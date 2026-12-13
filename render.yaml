@@ -1,0 +1,51 @@
+# SpeakEase AI — one web service and one Postgres database.
+# The web service is pinned to a single instance and one uvicorn worker so the
+# in-process worker and WebSocket sessions are not split across processes.
+# Free web services sleep after inactivity; move this service to an always-on
+# plan before hackathon judging.
+
+databases:
+  - name: speakease-db
+    databaseName: speakease
+    user: speakease
+    plan: free
+    region: oregon
+    postgresMajorVersion: "16"
+
+services:
+  - type: web
+    name: speakease
+    runtime: python
+    plan: free
+    region: oregon
+    numInstances: 1
+    healthCheckPath: /health
+    buildCommand: pip install -r requirements.txt
+    startCommand: "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port $PORT --workers 1"
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.8"
+      - key: APP_ENV
+        value: production
+      - key: LOG_LEVEL
+        value: INFO
+      - key: DATABASE_URL
+        fromDatabase:
+          name: speakease-db
+          property: connectionString
+      - key: PUBLIC_BASE_URL
+        sync: false
+      - key: EMERGENCY_OUTBOUND_KILL_SWITCH
+        value: "true"
+      - key: TEST_TARGET_PHONE
+        sync: false
+      - key: ANTHROPIC_MODEL
+        value: claude-haiku-4-5
+      - key: MAX_CALL_DURATION_SECONDS
+        value: "180"
+      - key: DAILY_REQUEST_CAP
+        value: "25"
+      - key: MAX_CONCURRENT_CALLS
+        value: "1"
+      - key: CALLBACK_MAX_ATTEMPTS
+        value: "2"

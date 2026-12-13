@@ -1,0 +1,151 @@
+"""Environment configuration. Missing or invalid required values fail at startup."""
+
+from __future__ import annotations
+
+from functools import lru_cache
+from typing import Literal
+from urllib.parse import urlparse
+
+from pydantic import Field, SecretStr, field_validator, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from app.db import normalize_database_url
+from app.enums import ScenarioType
+from app.phone import require_e164
+
+_OPTIONAL_PHONE_FIELDS = (
+    "test_target_phone_food_order",
+    "test_target_phone_support_inquiry",
+    "test_target_phone_appointment_booking",
+    "test_target_phone_restaurant_reservation",
+    "test_target_phone_item_availability",
+)
+
+
+class Settings(BaseSettings):
+    """Process configuration loaded only from the environment (and an optional .env)."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+        case_sensitive=False,
+    )
+
+    app_env: Literal["local", "test", "production"] = "local"
+    log_level: str = "INFO"
+    public_base_url: str
+    database_url: str
+    emergency_outbound_kill_switch: bool
+    test_target_phone: str
+
+    test_target_phone_food_order: str | None = None
+    test_target_phone_support_inquiry: str | None = None
+    test_target_phone_appointment_booking: str | None = None
+    test_target_phone_restaurant_reservation: str | None = None
+    test_target_phone_item_availability: str | None = None
+
+    # Not required until later phases. Present so deploys can set them early.
+    twilio_account_sid: str | None = None
+    twilio_auth_token: SecretStr | None = None
+    twilio_phone_number: str | None = None
+    anthropic_api_key: SecretStr | None = None
+    anthropic_model: str = "claude-haiku-4-5"
+
+    max_call_duration_seconds: int = Field(default=180, ge=30, le=900)
+    daily_request_cap: int = Field(default=25, ge=1, le=10_000)
+    max_concurrent_calls: int = Field(default=1, ge=1, le=10)
+    callback_max_attempts: int = Field(default=2, ge=1, le=5)
+
+    @field_validator(
+        "test_target_phone_food_order",
+        "test_target_phone_support_inquiry",
+        "test_target_phone_appointment_booking",
+        "test_target_phone_restaurant_reservation",
+        "test_target_phone_item_availability",
+        "twilio_account_sid",
+        "twilio_phone_number",
+        mode="before",
+    )
+    @classmethod
+    def blank_to_none(cls, value: object) -> object:
+        if value is None:
+            return None
+        if isinstance(value, str) and value.strip() == "":
+            return None
+        return value
+
+    @field_validator("log_level")
+    @classmethod
+    def known_log_level(cls, value: str) -> str:
+        allowed = {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
+        normalized = value.strip().upper()
+        if normalized not in allowed:
+            raise ValueError(f"LOG_LEVEL must be one of {sorted(allowed)}")
+        return normalized
+
+    @field_validator("public_base_url")
+    @classmethod
+    def origin_only(cls, value: str) -> str:
+        parsed = urlparse(value.strip())
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            raise ValueError("PUBLIC_BASE_URL must be an absolute http(s) origin")
+        if parsed.username or parsed.password:
+            raise ValueError("PUBLIC_BASE_URL must not include userinfo")
+        if parsed.path not in {"", "/"} or parsed.query or parsed.params or parsed.fragment:
+            raise ValueError("PUBLIC_BASE_URL must be an origin without a path, query, or fragment")
+        return f"{parsed.scheme}://{parsed.netloc}"
+
+    @field_validator("database_url")
+    @classmethod
+    def valid_database_url(cls, value: str) -> str:
+        return normalize_database_url(value)
+
+    @field_validator("emergency_outbound_kill_switch", mode="before")
+    @classmethod
+    def kill_switch_required(cls, value: object) -> object:
+        if value is None or (isinstance(value, str) and value.strip() == ""):
+            raise ValueError("EMERGENCY_OUTBOUND_KILL_SWITCH is required")
+        return value
+
+    @field_validator("test_target_phone")
+    @classmethod
+    def default_target_phone(cls, value: str) -> str:
+        return require_e164(value)
+
+    @field_validator(*_OPTIONAL_PHONE_FIELDS)
+    @classmethod
+    def optional_target_phone(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return require_e164(value)
+
+    @field_validator("twilio_phone_number")
+    @classmethod
+    def optional_twilio_phone(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return require_e164(value)
+
+    @field_validator("anthropic_api_key", "twilio_auth_token", mode="before")
+    @classmethod
+    def blank_secret_to_none(cls, value: object) -> object:
+        if value is None or (isinstance(value, str) and value.strip() == ""):
+            return None
+        return value
+
+    @model_validator(mode="after")
+    def production_requires_https(self) -> Settings:
+        if self.app_env == "production" and not self.public_base_url.startswith("https://"):
+            raise ValueError("PUBLIC_BASE_URL must use https when APP_ENV=production")
+        return self
+
+    def phone_for_scenario(self, scenario: ScenarioType) -> str:
+        field = f"test_target_phone_{scenario.value.lower()}"
+        override = getattr(self, field)
+        return override or self.test_target_phone
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    return Settings()

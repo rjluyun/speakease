@@ -1,0 +1,121 @@
+"""RESTAURANT_RESERVATION: party size and an approved window. No deposits."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from decimal import Decimal
+from enum import Enum
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from app.enums import Outcome, ScenarioType
+from app.scenarios.errors import ScenarioValidationError
+from app.scenarios.guards import (
+    assert_no_payment,
+    assert_slot_in_window,
+    parse_model,
+    reject_confirmation_fields,
+    require_fictional_name,
+    require_reason,
+    validate_approved_window,
+)
+from app.scenarios.registry import Scenario, registry
+
+_SCENARIO = ScenarioType.RESTAURANT_RESERVATION
+
+
+class SeatingPreference(str, Enum):
+    INDOOR = "INDOOR"
+    OUTDOOR = "OUTDOOR"
+    BAR = "BAR"
+    ANY = "ANY"
+
+
+class RestaurantReservationPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    guest_name: str = Field(min_length=2, max_length=80)
+    party_size: int = Field(ge=1, le=12)
+    window_start: datetime
+    window_end: datetime
+    seating_preference: SeatingPreference | None = None
+    dietary_note: str | None = Field(default=None, max_length=200)
+
+
+class RestaurantReservationOutcome(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    confirmed_start: datetime | None = None
+    party_size: int | None = Field(default=None, ge=1, le=12)
+    reason: str | None = Field(default=None, max_length=500)
+
+
+def validate_payload(data: dict, *, authorized_budget: Decimal | None = None) -> RestaurantReservationPayload:
+    del authorized_budget
+    payload = parse_model(RestaurantReservationPayload, data, scenario_type=_SCENARIO, code="INVALID_PAYLOAD")
+    assert isinstance(payload, RestaurantReservationPayload)
+    if payload.dietary_note == "":
+        payload.dietary_note = None
+    payload.guest_name = require_fictional_name(payload.guest_name, scenario_type=_SCENARIO)
+    assert_no_payment(payload.dietary_note, scenario_type=_SCENARIO)
+    validate_approved_window(payload.window_start, payload.window_end, scenario_type=_SCENARIO)
+    return payload
+
+
+def validate_outcome(
+    data: dict,
+    *,
+    outcome: Outcome,
+    payload: RestaurantReservationPayload | None = None,
+    authorized_budget: Decimal | None = None,
+) -> RestaurantReservationOutcome:
+    del authorized_budget
+    parsed = parse_model(RestaurantReservationOutcome, data, scenario_type=_SCENARIO, code="INVALID_OUTCOME")
+    assert isinstance(parsed, RestaurantReservationOutcome)
+    assert_no_payment(parsed.reason, scenario_type=_SCENARIO)
+    require_reason(outcome, parsed.reason, scenario_type=_SCENARIO)
+    reject_confirmation_fields(
+        parsed,
+        ("confirmed_start", "party_size"),
+        outcome=outcome,
+        scenario_type=_SCENARIO,
+    )
+    if outcome != Outcome.CONFIRMED:
+        return parsed
+    if parsed.confirmed_start is None or parsed.party_size is None:
+        raise ScenarioValidationError(
+            "CONFIRMED reservations require a slot and a party size",
+            code="CONFIRMATION_INCOMPLETE",
+            scenario_type=_SCENARIO,
+        )
+    if not isinstance(payload, RestaurantReservationPayload):
+        raise ScenarioValidationError(
+            "The approved payload is required to verify the reservation",
+            code="PAYLOAD_REQUIRED",
+            scenario_type=_SCENARIO,
+        )
+    assert_slot_in_window(
+        parsed.confirmed_start,
+        payload.window_start,
+        payload.window_end,
+        scenario_type=_SCENARIO,
+    )
+    if parsed.party_size != payload.party_size:
+        raise ScenarioValidationError(
+            "Confirmed party size does not match the approved request",
+            code="OUTSIDE_BOUNDS",
+            scenario_type=_SCENARIO,
+        )
+    return parsed
+
+
+registry.register(
+    Scenario(
+        scenario_type=_SCENARIO,
+        description="Reserve a table for a party size inside an approved window. No deposits.",
+        payload_model=RestaurantReservationPayload,
+        outcome_model=RestaurantReservationOutcome,
+        validate_payload=validate_payload,
+        validate_outcome=validate_outcome,
+    )
+)

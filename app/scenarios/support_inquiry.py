@@ -1,0 +1,93 @@
+"""SUPPORT_INQUIRY: one approved question and a fictional reference. No account changes or fees."""
+
+from __future__ import annotations
+
+from decimal import Decimal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from app.enums import Outcome, ScenarioType
+from app.scenarios.errors import ScenarioValidationError
+from app.scenarios.guards import (
+    assert_no_account_change,
+    assert_no_payment,
+    parse_model,
+    reject_confirmation_fields,
+    require_fictional_name,
+    require_fictional_reference,
+    require_reason,
+)
+from app.scenarios.registry import Scenario, registry
+
+_SCENARIO = ScenarioType.SUPPORT_INQUIRY
+
+
+class SupportInquiryPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    customer_name: str = Field(min_length=2, max_length=80)
+    question: str = Field(min_length=10, max_length=500)
+    reference_id: str = Field(min_length=4, max_length=20)
+
+
+class SupportInquiryOutcome(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    answer: str | None = Field(default=None, max_length=500)
+    ticket_number: str | None = Field(default=None, max_length=20)
+    reason: str | None = Field(default=None, max_length=500)
+
+
+def validate_payload(data: dict, *, authorized_budget: Decimal | None = None) -> SupportInquiryPayload:
+    del authorized_budget
+    payload = parse_model(SupportInquiryPayload, data, scenario_type=_SCENARIO, code="INVALID_PAYLOAD")
+    assert isinstance(payload, SupportInquiryPayload)
+    payload.customer_name = require_fictional_name(payload.customer_name, scenario_type=_SCENARIO)
+    payload.reference_id = require_fictional_reference(payload.reference_id, scenario_type=_SCENARIO)
+    assert_no_payment(payload.question, scenario_type=_SCENARIO)
+    assert_no_account_change(payload.question, scenario_type=_SCENARIO)
+    return payload
+
+
+def validate_outcome(
+    data: dict,
+    *,
+    outcome: Outcome,
+    payload: SupportInquiryPayload | None = None,
+    authorized_budget: Decimal | None = None,
+) -> SupportInquiryOutcome:
+    del payload, authorized_budget
+    parsed = parse_model(SupportInquiryOutcome, data, scenario_type=_SCENARIO, code="INVALID_OUTCOME")
+    assert isinstance(parsed, SupportInquiryOutcome)
+    for text in (parsed.answer, parsed.ticket_number, parsed.reason):
+        assert_no_payment(text, scenario_type=_SCENARIO)
+        assert_no_account_change(text, scenario_type=_SCENARIO)
+    require_reason(outcome, parsed.reason, scenario_type=_SCENARIO)
+    reject_confirmation_fields(
+        parsed,
+        ("answer", "ticket_number"),
+        outcome=outcome,
+        scenario_type=_SCENARIO,
+    )
+    if outcome == Outcome.CONFIRMED:
+        if parsed.ticket_number:
+            parsed.ticket_number = require_fictional_reference(parsed.ticket_number, scenario_type=_SCENARIO)
+        if not (parsed.answer and parsed.answer.strip()) and not parsed.ticket_number:
+            raise ScenarioValidationError(
+                "CONFIRMED support inquiries require an answer or a ticket number",
+                code="CONFIRMATION_INCOMPLETE",
+                scenario_type=_SCENARIO,
+            )
+    return parsed
+
+
+registry.register(
+    Scenario(
+        scenario_type=_SCENARIO,
+        description="Ask one approved support question with a fictional reference. No account changes or fees.",
+        payload_model=SupportInquiryPayload,
+        outcome_model=SupportInquiryOutcome,
+        validate_payload=validate_payload,
+        validate_outcome=validate_outcome,
+    )
+)
