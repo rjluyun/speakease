@@ -12,6 +12,8 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
 from app import __version__
+from app.admin.routes import LoginRequired, login_required_handler
+from app.admin.routes import router as admin_router
 from app.api.callback import router as callback_router
 from app.api.health import router as health_router
 from app.api.outbound import router as outbound_router
@@ -71,6 +73,8 @@ def create_app() -> FastAPI:
     app.include_router(voice_router)
     app.include_router(outbound_router)
     app.include_router(callback_router)
+    app.include_router(admin_router)
+    app.add_exception_handler(LoginRequired, login_required_handler)
     return app
 
 

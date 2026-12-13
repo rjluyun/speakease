@@ -1,0 +1,158 @@
+{% extends "admin/base.html" %}
+{% block title %}Requests · SpeakEase admin{% endblock %}
+{% block actions %}
+<form method="post" action="/admin/logout">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <button class="secondary" type="submit">Log out</button>
+</form>
+{% endblock %}
+{% block content %}
+  <h1>Requests</h1>
+  <p class="note">Read-only. Nothing here places a call or changes a request. Phone numbers are masked.</p>
+
+  {% if page.errors %}
+  <ul class="errors">
+    {% for error in page.errors %}
+    <li role="alert">{{ error }}</li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+
+  <form class="filters" method="get" action="/admin"
+        data-filter-scenario="{{ page.filters.scenario_type }}"
+        data-filter-status="{{ page.filters.status }}"
+        data-filter-outcome="{{ page.filters.outcome }}">
+    <label>From
+      <input type="date" name="from_date" value="{{ page.filters.from_date }}">
+    </label>
+    <label>To
+      <input type="date" name="to_date" value="{{ page.filters.to_date }}">
+    </label>
+    <label>Request ID
+      <input type="text" name="request_id" value="{{ page.filters.request_id }}" maxlength="36" spellcheck="false">
+    </label>
+    <label>Scenario
+      <select name="scenario_type">
+        <option value="">Any</option>
+        {% for value, label in page.scenario_options %}
+        <option value="{{ value }}"{% if page.filters.scenario_type == value %} selected{% endif %}>{{ label }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>Status
+      <select name="status">
+        <option value="">Any</option>
+        {% for value in page.status_options %}
+        <option value="{{ value }}"{% if page.filters.status == value %} selected{% endif %}>{{ value }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>Outcome
+      <select name="outcome">
+        <option value="">Any</option>
+        {% for value in page.outcome_options %}
+        <option value="{{ value }}"{% if page.filters.outcome == value %} selected{% endif %}>{{ value }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <div class="filter-actions">
+      <button type="submit">Apply</button>
+      <a class="button secondary" href="/admin">Clear</a>
+    </div>
+  </form>
+
+  <ul class="metrics" id="metrics">
+    <li data-metric="total"><span>Total</span><strong>{{ page.total }}</strong></li>
+    <li data-metric="confirmed"><span>Confirmed</span><strong>{{ page.confirmed }}</strong></li>
+    <li data-metric="unsuccessful"><span>Unsuccessful</span><strong>{{ page.unsuccessful }}</strong></li>
+    <li data-metric="uncertain"><span>Uncertain</span><strong>{{ page.uncertain }}</strong></li>
+    <li data-metric="pending"><span>Pending / in progress</span><strong>{{ page.pending }}</strong></li>
+    <li data-metric="incomplete"><span>Incomplete</span><strong>{{ page.incomplete }}</strong></li>
+  </ul>
+
+  <div class="scroll">
+    <table class="scenario">
+      <caption class="note">Requests by scenario</caption>
+      <thead>
+        <tr>
+          <th>Scenario</th>
+          <th>Requests</th>
+          <th>Confirmed</th>
+          <th>Unsuccessful</th>
+          <th>Uncertain</th>
+          <th>Pending / in progress</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in page.scenarios %}
+        <tr data-scenario="{{ row.scenario_type }}" data-total="{{ row.total }}" data-confirmed="{{ row.confirmed }}" data-unsuccessful="{{ row.unsuccessful }}" data-uncertain="{{ row.uncertain }}" data-pending="{{ row.pending }}">
+          <td data-label="Scenario">{{ row.label }}</td>
+          <td data-label="Requests">{{ row.total }}</td>
+          <td data-label="Confirmed">{{ row.confirmed }}</td>
+          <td data-label="Unsuccessful">{{ row.unsuccessful }}</td>
+          <td data-label="Uncertain">{{ row.uncertain }}</td>
+          <td data-label="Pending / in progress">{{ row.pending }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+
+  <p class="note">{{ page.matched }} matching request{% if page.matched != 1 %}s{% endif %}{% if page.truncated %}. Showing the newest {{ page.requests|length }}{% endif %}.</p>
+
+  <div class="scroll">
+    {% if not page.requests %}
+    <p class="empty">No requests match these filters.</p>
+    {% endif %}
+    {% for row in page.requests %}
+    <details class="request" data-request-id="{{ row.request_id }}" data-scenario="{{ row.scenario }}" data-status="{{ row.request_status }}" data-outcome="{{ row.outcome }}" data-inbound="{{ row.inbound_status }}" data-outbound="{{ row.outbound_status }}" data-callback="{{ row.callback_status }}" data-duration="{{ row.duration_seconds }}">
+      <summary>
+        <span><span class="k">Request</span><code>{{ row.request_id }}</code></span>
+        <span><span class="k">When</span>{{ row.created_at }}</span>
+        <span><span class="k">Scenario</span><span class="badge">{{ row.scenario_label }}</span></span>
+        <span><span class="k">Customer</span><span class="phone">{{ row.masked_customer }}</span></span>
+        <span><span class="k">Target</span>{{ row.target_name }}</span>
+        <span class="wide"><span class="k">Summary</span>{{ row.summary }}</span>
+        <span><span class="k">Inbound</span>{{ row.inbound_status or "—" }}</span>
+        <span><span class="k">Outbound</span>{{ row.outbound_status or "—" }}</span>
+        <span><span class="k">Callback</span>{{ row.callback_status }}</span>
+        <span><span class="k">Outcome</span><span class="badge {{ row.outcome|lower }}">{{ row.outcome or "—" }}</span></span>
+        <span><span class="k">Duration</span>{{ row.duration_label }}</span>
+      </summary>
+      <div class="detail">
+        <div class="legs">
+          {% for leg in row.legs %}
+          <section class="leg" data-call-type="{{ leg.call_type }}">
+            <h3>{{ leg.label }}</h3>
+            <p>Status <strong>{{ leg.status }}</strong></p>
+            <p>Started {{ leg.started_at }}</p>
+            <p>Ended {{ leg.ended_at }}</p>
+            <p>Duration {{ leg.duration }}</p>
+            <p>Number <span class="phone">{{ leg.masked_number }}</span></p>
+          </section>
+          {% endfor %}
+          <section class="outcome">
+            <h3>Verified outcome</h3>
+            {% if row.verified_summary %}
+            <p>{{ row.verified_summary }}</p>
+            {% else %}
+            <p>No verified outcome yet.</p>
+            {% endif %}
+            {% if row.outcome_rows %}
+            <dl>
+              {% for label, value in row.outcome_rows %}
+              <dt>{{ label }}</dt>
+              <dd>{{ value }}</dd>
+              {% endfor %}
+            </dl>
+            {% endif %}
+            {% if row.failure_reason %}
+            <p>Failure reason: {{ row.failure_reason }}</p>
+            {% endif %}
+          </section>
+        </div>
+      </div>
+    </details>
+    {% endfor %}
+  </div>
+{% endblock %}

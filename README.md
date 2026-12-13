@@ -1,6 +1,6 @@
 # SpeakEase AI
 
-SpeakEase is a phone-only AI proxy for people who get anxious about calling. The caller talks only to SpeakEase. After they approve a bounded request, an in-process worker places one outbound call to an allowlisted fictional test desk, then calls the customer back with a deterministic spoken summary of the verified outcome. The `/admin` dashboard is not built yet.
+SpeakEase is a phone-only AI proxy for people who get anxious about calling. The caller talks only to SpeakEase. After they approve a bounded request, an in-process worker places one outbound call to an allowlisted fictional test desk, then calls the customer back with a deterministic spoken summary of the verified outcome. `/admin` is a read-only operator view of those requests.
 
 This repository is for the Twilio Voice AI Hackathon (Track 1: The Voice AI Agent). Five scenarios share one request lifecycle. Phase 2 is the inbound customer leg. Phase 3 claims the `TARGET_OUTBOUND` job and dials only an allowlisted test target, then runs ConversationRelay with Claude Haiku. The backend, not the model, decides `CONFIRMED`, `UNSUCCESSFUL`, or `UNCERTAIN`. Phase 4 speaks that stored outcome back to the caller's own number with Twilio `<Say>`. The callback does not call a language model.
 
@@ -41,7 +41,9 @@ When that target call stores an outcome, the same transaction enqueues one `CUST
 
 ```text
 app/                 FastAPI app, config, models, state machine, jobs, scenarios, voice
-app/voice/           Inbound webhook, ConversationRelay socket, Haiku intake
+app/admin/           Read-only /admin login, session, and queries
+app/templates/admin/ Server-rendered dashboard pages
+app/voice/           Inbound webhook, ConversationRelay socket, Haiku intake, callback
 alembic/             Migration env and schema
 tests/               pytest suite
 render.yaml          Single-instance web service and Postgres
@@ -66,9 +68,26 @@ python -m app.seed
 uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1
 ```
 
-`GET /health` returns `{"status":"ok","version":"0.4.0"}`.
+`GET /health` returns `{"status":"ok","version":"0.5.0"}`.
 
 `python -m app.seed` upserts one active fictional test target per scenario. Run it before a live call. A later run with a different phone deactivates the previous number for that scenario. `render.yaml` runs the seed on boot after migrations.
+
+## Admin dashboard
+
+`/admin` lists requests, counts, and the inbound, outbound, and callback legs. It does not place calls or change rows. There is no JSON API for the same data.
+
+`GET /admin/login` renders the form. `POST /admin/login` and `POST /admin/logout` require the CSRF token from that form. The session cookie is signed, `HttpOnly`, and `SameSite=Lax`, with `Path=/admin`. It is `Secure` when `PUBLIC_BASE_URL` is `https` or `APP_ENV=production`. `ADMIN_SESSION_TTL_SECONDS` is the lifetime (default 28800).
+
+The password is checked against `ADMIN_PASSWORD_HASH` (PBKDF2-HMAC-SHA256). `ADMIN_SESSION_SECRET` signs the cookie. If either is unset or blank, login is denied. Failed attempts are counted per connecting address, not `X-Forwarded-For`. The failure that reaches `ADMIN_LOGIN_MAX_FAILURES` (default 5) inside `ADMIN_LOGIN_WINDOW_SECONDS` (default 900), and every later attempt in that window, returns HTTP 429.
+
+Phone numbers on the page use the same masking helper as the logs. Transcripts, call SIDs, tokens, and the password hash are not rendered.
+
+```bash
+python -m app.admin.passwords
+python -c "import secrets; print(secrets.token_urlsafe(32))"
+```
+
+Filters are query parameters on `GET /admin`: `from_date`, `to_date`, `request_id`, `scenario_type`, `status` (`request_status`), and `outcome`. Dates are inclusive UTC calendar days.
 
 ## Inbound call
 
@@ -209,7 +228,7 @@ DATABASE_URL=postgresql+psycopg://speakease:change-me@localhost:5432/speakease a
 
 `render.yaml` defines a free web service (`numInstances: 1`) and a free Postgres 16 database in Oregon. The start command migrates, seeds fictional test targets, then runs uvicorn with `--workers 1` bound to `0.0.0.0:$PORT`. That single process runs the WebSocket sessions and the outbound job loop together.
 
-Set `PUBLIC_BASE_URL` to the service's public `https` origin, `TEST_TARGET_PHONE` to a consenting fictional test number, and the Twilio and Anthropic secrets in the Render dashboard. `EMERGENCY_OUTBOUND_KILL_SWITCH` ships as `true`.
+Set `PUBLIC_BASE_URL` to the service's public `https` origin, `TEST_TARGET_PHONE` to a consenting fictional test number, and the Twilio and Anthropic secrets in the Render dashboard. `EMERGENCY_OUTBOUND_KILL_SWITCH` ships as `true`. Set `ADMIN_PASSWORD_HASH` and `ADMIN_SESSION_SECRET` before using `/admin`. Until both are set, login is denied.
 
 Free web services sleep after about 15 minutes idle, and free Postgres expires after 30 days. Move the web service to an always-on plan before judging.
 
@@ -244,6 +263,11 @@ Free web services sleep after about 15 minutes idle, and free Postgres expires a
 | `CALLBACK_BACKOFF_SECONDS` | no | Default 60. Attempt n waits this many seconds times 2^(n-1). |
 | `CALLBACK_MACHINE_DETECTION` | no | `DetectMessageEnd` (default) or `Enable`. |
 | `CALLBACK_PAUSE_SECONDS` | no | Default 1. Pause before each `<Say>` in the callback. |
+| `ADMIN_PASSWORD_HASH` | admin | PBKDF2 hash. Login is denied when this or the session secret is unset. |
+| `ADMIN_SESSION_SECRET` | admin | 16+ characters. Signs the admin session cookie. |
+| `ADMIN_SESSION_TTL_SECONDS` | no | Default 28800. Admin session lifetime. |
+| `ADMIN_LOGIN_MAX_FAILURES` | no | Default 5. Failed logins per address that trip HTTP 429. |
+| `ADMIN_LOGIN_WINDOW_SECONDS` | no | Default 900. Window for that failure count. |
 
 ## Not verified against a live call
 

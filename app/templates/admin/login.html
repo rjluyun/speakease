@@ -1,0 +1,16 @@
+{% extends "admin/base.html" %}
+{% block title %}Log in · SpeakEase admin{% endblock %}
+{% block content %}
+  <h1>Log in</h1>
+  <p class="note">Internal view of requests. This page cannot place a call or change a row.</p>
+  <form class="login" method="post" action="/admin/login" autocomplete="off">
+    {% if error %}
+    <p class="error" role="alert">{{ error }}</p>
+    {% endif %}
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label>Password
+      <input type="password" name="password" autocomplete="current-password" maxlength="256" required>
+    </label>
+    <button type="submit">Log in</button>
+  </form>
+{% endblock %}

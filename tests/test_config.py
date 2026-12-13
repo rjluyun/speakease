@@ -142,3 +142,33 @@ def test_blank_secret_is_absent() -> None:
 def test_invalid_log_level_fails() -> None:
     with pytest.raises(ValidationError):
         _settings(log_level="verbose")
+
+
+def test_admin_secrets_are_optional_and_blank_is_unconfigured() -> None:
+    settings = _settings()
+    assert settings.admin_password_hash is None
+    assert settings.admin_session_secret is None
+    assert settings.admin_session_ttl_seconds == 28800
+    assert settings.admin_login_max_failures == 5
+    assert settings.admin_login_window_seconds == 900
+    blank = _settings(admin_password_hash="  ", admin_session_secret="")
+    assert blank.admin_password_hash is None
+    assert blank.admin_session_secret is None
+
+
+def test_admin_password_hash_must_be_pbkdf2() -> None:
+    from app.admin.passwords import hash_password
+
+    with pytest.raises(ValidationError):
+        _settings(admin_password_hash="plaintext-password")
+    stored = hash_password("correct-horse", iterations=100_000)
+    settings = _settings(admin_password_hash=stored, admin_session_secret="x" * 16)
+    assert settings.admin_password_hash is not None
+    assert settings.admin_password_hash.get_secret_value() == stored
+
+
+def test_admin_session_secret_must_be_long_enough() -> None:
+    with pytest.raises(ValidationError):
+        _settings(admin_session_secret="short-secret")
+    with pytest.raises(ValidationError):
+        _settings(admin_session_ttl_seconds=10)
