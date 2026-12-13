@@ -10,6 +10,9 @@ os.environ["EMERGENCY_OUTBOUND_KILL_SWITCH"] = "true"
 os.environ["TEST_TARGET_PHONE"] = "+15555550100"
 os.environ["APP_ENV"] = "test"
 os.environ["LOG_LEVEL"] = "INFO"
+os.environ["TWILIO_AUTH_TOKEN"] = "test-auth-token"
+os.environ["ANTHROPIC_API_KEY"] = "sk-ant-test"
+os.environ["ANTHROPIC_MODEL"] = "claude-haiku-4-5"
 
 import pytest
 from sqlalchemy.orm import Session

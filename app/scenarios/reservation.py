@@ -22,6 +22,10 @@ from app.scenarios.guards import (
 from app.scenarios.registry import Scenario, registry
 
 _SCENARIO = ScenarioType.RESTAURANT_RESERVATION
+INTAKE_PROMPT = (
+    "Collect a fictional name, a party size from 1 to 12, and a timezone-aware window "
+    "start and end. Seating and a dietary note are optional. Refuse deposits."
+)
 
 
 class SeatingPreference(str, Enum):
@@ -113,6 +117,7 @@ registry.register(
     Scenario(
         scenario_type=_SCENARIO,
         description="Reserve a table for a party size inside an approved window. No deposits.",
+        intake_prompt=INTAKE_PROMPT,
         payload_model=RestaurantReservationPayload,
         outcome_model=RestaurantReservationOutcome,
         validate_payload=validate_payload,

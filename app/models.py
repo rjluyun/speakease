@@ -87,9 +87,13 @@ class ServiceRequest(Base):
     __tablename__ = "requests"
     __table_args__ = (
         CheckConstraint(
-            "scenario_type IN ('FOOD_ORDER', 'SUPPORT_INQUIRY', 'APPOINTMENT_BOOKING', "
-            "'RESTAURANT_RESERVATION', 'ITEM_AVAILABILITY')",
+            "scenario_type IS NULL OR scenario_type IN ('FOOD_ORDER', 'SUPPORT_INQUIRY', "
+            "'APPOINTMENT_BOOKING', 'RESTAURANT_RESERVATION', 'ITEM_AVAILABILITY')",
             name="ck_requests_scenario_type",
+        ),
+        CheckConstraint(
+            "request_status IN ('IN_PROGRESS', 'INCOMPLETE') OR scenario_type IS NOT NULL",
+            name="ck_requests_scenario_when_authorized",
         ),
         CheckConstraint(
             "request_status IN ('IN_PROGRESS', 'INCOMPLETE', 'AUTHORIZED', "
@@ -128,7 +132,8 @@ class ServiceRequest(Base):
         ForeignKey("targets.target_id", ondelete="RESTRICT"),
         nullable=True,
     )
-    scenario_type: Mapped[ScenarioType] = mapped_column(_enum(ScenarioType), nullable=False)
+    # Null only while the inbound call has not identified a scenario yet.
+    scenario_type: Mapped[ScenarioType | None] = mapped_column(_enum(ScenarioType), nullable=True)
     request_payload: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     authorized_budget: Mapped[Decimal | None] = mapped_column(Numeric(10, 2), nullable=True)
     request_status: Mapped[RequestStatus] = mapped_column(

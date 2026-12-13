@@ -15,6 +15,7 @@ from app.scenarios.errors import UnknownScenarioError
 class Scenario:
     scenario_type: ScenarioType
     description: str
+    intake_prompt: str
     payload_model: type[BaseModel]
     outcome_model: type[BaseModel]
     validate_payload: Callable[..., BaseModel]

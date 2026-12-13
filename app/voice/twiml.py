@@ -1,0 +1,67 @@
+"""TwiML for the inbound ConversationRelay leg.
+
+Attribute names match Twilio's ConversationRelay noun. The per-call token is a
+``<Parameter>`` value, never part of the WebSocket URL.
+"""
+
+from __future__ import annotations
+
+from urllib.parse import urlparse
+from xml.sax.saxutils import quoteattr
+
+INBOUND_PATH = "/twilio/voice/inbound"
+RELAY_PATH = "/twilio/conversation-relay"
+
+# Spoken by Twilio as welcomeGreeting, before the model talks.
+DISCLOSURE = (
+    "This is SpeakEase, an AI research prototype. "
+    "This is a simulated test call. I can't place real orders, bookings, or payments, "
+    "and I can't take medical or insurance details. "
+    "You can do a food order, a support question, an appointment, a restaurant reservation, "
+    "or an item availability check. What should this test cover?"
+)
+
+_HINTS = "Margherita,Pepperoni,Veggie Supreme,appointment,reservation,availability"
+
+
+def websocket_url(public_base_url: str) -> str:
+    """Map the public origin to the ConversationRelay socket URL.
+
+    Twilio requires ``wss://`` for a production socket. ``https`` becomes
+    ``wss`` and ``http`` becomes ``ws`` so local tests can still connect.
+    """
+    parsed = urlparse(public_base_url)
+    scheme = "wss" if parsed.scheme == "https" else "ws"
+    return f"{scheme}://{parsed.netloc}{RELAY_PATH}"
+
+
+def conversation_relay_twiml(*, public_base_url: str, token: str) -> str:
+    url = websocket_url(public_base_url)
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        "<Response><Connect>"
+        "<ConversationRelay "
+        f"url={quoteattr(url)} "
+        f"welcomeGreeting={quoteattr(DISCLOSURE)} "
+        'welcomeGreetingInterruptible="any" '
+        'language="en-US" '
+        'ttsProvider="Google" '
+        'voice="en-US-Chirp3-HD-Aoede" '
+        'transcriptionProvider="Deepgram" '
+        'speechTimeout="auto" '
+        'interruptible="any" '
+        f"hints={quoteattr(_HINTS)}>"
+        f"<Parameter name=\"callToken\" value={quoteattr(token)}/>"
+        "</ConversationRelay></Connect></Response>"
+    )
+
+
+def say_and_hangup(message: str) -> str:
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        f"<Response><Say>{_xml_text(message)}</Say><Hangup/></Response>"
+    )
+
+
+def _xml_text(value: str) -> str:
+    return value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")

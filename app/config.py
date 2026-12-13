@@ -51,6 +51,12 @@ class Settings(BaseSettings):
     twilio_phone_number: str | None = None
     anthropic_api_key: SecretStr | None = None
     anthropic_model: str = "claude-haiku-4-5"
+    # Tight caps so a voice turn cannot hang the call or run away on tokens.
+    anthropic_max_tokens: int = Field(default=320, ge=64, le=800)
+    anthropic_timeout_seconds: float = Field(default=8.0, ge=1.0, le=20.0)
+    ws_token_ttl_seconds: int = Field(default=120, ge=30, le=300)
+    inbound_silence_seconds: float = Field(default=15.0, ge=5.0, le=60.0)
+    inbound_silence_prompts: int = Field(default=1, ge=0, le=2)
 
     max_call_duration_seconds: int = Field(default=180, ge=30, le=900)
     daily_request_cap: int = Field(default=25, ge=1, le=10_000)

@@ -23,6 +23,11 @@ from app.scenarios.guards import (
 from app.scenarios.registry import Scenario, registry
 
 _SCENARIO = ScenarioType.APPOINTMENT_BOOKING
+INTAKE_PROMPT = (
+    "Collect a fictional name, a consultation type of GENERAL_CHECKUP, DENTAL, VISION, "
+    "or PHYSIOTHERAPY, and a timezone-aware window start and end. Refuse symptoms, "
+    "diagnoses, history, insurance, and ID numbers."
+)
 
 
 class ConsultationType(str, Enum):
@@ -126,6 +131,7 @@ registry.register(
             "Book a general consultation inside an approved window. "
             "Symptoms, diagnoses, history, insurance, and ID numbers are refused."
         ),
+        intake_prompt=INTAKE_PROMPT,
         payload_model=AppointmentBookingPayload,
         outcome_model=AppointmentBookingOutcome,
         validate_payload=validate_payload,

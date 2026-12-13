@@ -20,6 +20,10 @@ from app.scenarios.guards import (
 from app.scenarios.registry import Scenario, registry
 
 _SCENARIO = ScenarioType.SUPPORT_INQUIRY
+INTAKE_PROMPT = (
+    "Collect a fictional name, one question, and a short fictional reference id that "
+    "contains a letter. Refuse account changes, password resets, and fees."
+)
 
 
 class SupportInquiryPayload(BaseModel):
@@ -85,6 +89,7 @@ registry.register(
     Scenario(
         scenario_type=_SCENARIO,
         description="Ask one approved support question with a fictional reference. No account changes or fees.",
+        intake_prompt=INTAKE_PROMPT,
         payload_model=SupportInquiryPayload,
         outcome_model=SupportInquiryOutcome,
         validate_payload=validate_payload,

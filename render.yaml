@@ -21,7 +21,7 @@ services:
     numInstances: 1
     healthCheckPath: /health
     buildCommand: pip install -r requirements.txt
-    startCommand: "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port $PORT --workers 1"
+    startCommand: "alembic upgrade head && python -m app.seed && uvicorn app.main:app --host 0.0.0.0 --port $PORT --workers 1"
     envVars:
       - key: PYTHON_VERSION
         value: "3.12.8"
@@ -39,8 +39,24 @@ services:
         value: "true"
       - key: TEST_TARGET_PHONE
         sync: false
+      - key: TWILIO_ACCOUNT_SID
+        sync: false
+      - key: TWILIO_AUTH_TOKEN
+        sync: false
+      - key: TWILIO_PHONE_NUMBER
+        sync: false
+      - key: ANTHROPIC_API_KEY
+        sync: false
       - key: ANTHROPIC_MODEL
         value: claude-haiku-4-5
+      - key: ANTHROPIC_MAX_TOKENS
+        value: "320"
+      - key: ANTHROPIC_TIMEOUT_SECONDS
+        value: "8"
+      - key: WS_TOKEN_TTL_SECONDS
+        value: "120"
+      - key: INBOUND_SILENCE_SECONDS
+        value: "15"
       - key: MAX_CALL_DURATION_SECONDS
         value: "180"
       - key: DAILY_REQUEST_CAP

@@ -78,6 +78,8 @@ def test_registry_contains_exactly_the_five_scenarios() -> None:
     assert registered == set(ScenarioType)
     assert registry.get("FOOD_ORDER").scenario_type is ScenarioType.FOOD_ORDER
     assert registry.get(ScenarioType.ITEM_AVAILABILITY).payload_model is not None
+    for scenario in registry.all():
+        assert scenario.intake_prompt.strip()
     with pytest.raises(UnknownScenarioError):
         registry.get("PIZZA_NIGHT")
 
