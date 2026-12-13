@@ -27,6 +27,7 @@ class CallDialer(Protocol):
         status_callback_url: str,
         timeout_seconds: int,
         time_limit_seconds: int,
+        machine_detection: str = "Enable",
     ) -> str:
         """Return the Twilio CallSid for the new call."""
 
@@ -52,6 +53,7 @@ class TwilioDialer:
         status_callback_url: str,
         timeout_seconds: int,
         time_limit_seconds: int,
+        machine_detection: str = "Enable",
     ) -> str:
         account_sid = (self._settings.twilio_account_sid or "").strip()
         secret = self._settings.twilio_auth_token
@@ -69,7 +71,7 @@ class TwilioDialer:
             status_callback_event=["initiated", "ringing", "answered", "completed"],
             timeout=timeout_seconds,
             time_limit=time_limit_seconds,
-            machine_detection="Enable",
+            machine_detection=machine_detection,
             record=False,
         )
         sid = getattr(call, "sid", None)

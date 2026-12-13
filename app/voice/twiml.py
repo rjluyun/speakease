@@ -14,6 +14,8 @@ RELAY_PATH = "/twilio/conversation-relay"
 OUTBOUND_TWIML_PATH = "/twilio/voice/outbound"
 OUTBOUND_STATUS_PATH = "/twilio/voice/outbound/status"
 OUTBOUND_RELAY_PATH = "/twilio/conversation-relay/outbound"
+CALLBACK_TWIML_PATH = "/twilio/voice/callback"
+CALLBACK_STATUS_PATH = "/twilio/voice/callback/status"
 
 # Spoken by Twilio as welcomeGreeting, before the model talks.
 DISCLOSURE = (
@@ -95,6 +97,22 @@ def outbound_conversation_relay_twiml(*, public_base_url: str, token: str) -> st
 
 def hangup() -> str:
     return '<?xml version="1.0" encoding="UTF-8"?><Response><Hangup/></Response>'
+
+
+def callback_message_twiml(message: str, *, pause_seconds: int = 1) -> str:
+    """Deterministic TTS: a short pause, the outcome, one repeat. No model.
+
+    The pause gives a voicemail greeting a moment to finish when machine
+    detection returns before the beep. The message is spoken twice so a
+    clipped greeting does not erase the only copy.
+    """
+    pause = max(1, min(int(pause_seconds), 5))
+    spoken = f"<Say>{_xml_text(message)}</Say>"
+    gap = f'<Pause length="{pause}"/>'
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        f"<Response>{gap}{spoken}{gap}{spoken}</Response>"
+    )
 
 
 def say_and_hangup(message: str) -> str:

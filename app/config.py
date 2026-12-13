@@ -13,6 +13,8 @@ from app.db import normalize_database_url
 from app.enums import ScenarioType
 from app.phone import require_e164
 
+MachineDetectionMode = Literal["Enable", "DetectMessageEnd"]
+
 _OPTIONAL_PHONE_FIELDS = (
     "test_target_phone_food_order",
     "test_target_phone_support_inquiry",
@@ -67,6 +69,11 @@ class Settings(BaseSettings):
     daily_request_cap: int = Field(default=25, ge=1, le=10_000)
     max_concurrent_calls: int = Field(default=1, ge=1, le=10)
     callback_max_attempts: int = Field(default=2, ge=1, le=5)
+    # Base delay after an unanswered callback. Attempt n waits base * 2^(n-1).
+    callback_backoff_seconds: int = Field(default=60, ge=1, le=3600)
+    # DetectMessageEnd waits for the voicemail beep before Twilio fetches TwiML.
+    callback_machine_detection: MachineDetectionMode = "DetectMessageEnd"
+    callback_pause_seconds: int = Field(default=1, ge=1, le=5)
 
     @field_validator(
         "test_target_phone_food_order",

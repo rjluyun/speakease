@@ -82,6 +82,7 @@ def test_registry_contains_exactly_the_five_scenarios() -> None:
         assert scenario.intake_prompt.strip()
         assert scenario.outbound_prompt.strip()
         assert callable(scenario.summarize_outbound)
+        assert callable(scenario.summarize_callback)
     with pytest.raises(UnknownScenarioError):
         registry.get("PIZZA_NIGHT")
 

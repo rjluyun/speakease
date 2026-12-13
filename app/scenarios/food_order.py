@@ -7,6 +7,7 @@ from decimal import Decimal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.enums import Outcome, ScenarioType
+from app.scenarios.callback_copy import money_phrase, render_callback
 from app.scenarios.errors import BudgetExceededError, ScenarioValidationError
 from app.scenarios.guards import (
     assert_no_menu_extras,
@@ -57,6 +58,27 @@ class FoodOrderOutcome(BaseModel):
     confirmed_total: Decimal | None = Field(default=None, gt=0)
     eta_minutes: int | None = Field(default=None, ge=0, le=240)
     reason: str | None = Field(default=None, max_length=500)
+
+
+CALLBACK_INTRO = (
+    "This is SpeakEase, an AI research prototype, calling back about your simulated food order test."
+)
+
+
+def summarize_callback(outcome: Outcome, details: dict | None) -> str:
+    """Speak only the verified food-order outcome. No model is involved."""
+    info = details or {}
+    confirmed = None
+    if outcome == Outcome.CONFIRMED:
+        total = money_phrase(info.get("confirmed_total"))
+        eta = info.get("eta_minutes")
+        if isinstance(eta, str) and eta.isdigit():
+            eta = int(eta)
+        if total is not None and isinstance(eta, int):
+            confirmed = (
+                f"The order was confirmed. The verified total is {total} and the ETA is {eta} minutes."
+            )
+    return render_callback(CALLBACK_INTRO, outcome, confirmed, info)
 
 
 def summarize_outbound(payload: dict, *, authorized_budget: Decimal | None = None) -> str:
@@ -145,6 +167,7 @@ registry.register(
         intake_prompt=INTAKE_PROMPT,
         outbound_prompt=OUTBOUND_PROMPT,
         summarize_outbound=summarize_outbound,
+        summarize_callback=summarize_callback,
         payload_model=FoodOrderPayload,
         outcome_model=FoodOrderOutcome,
         validate_payload=validate_payload,

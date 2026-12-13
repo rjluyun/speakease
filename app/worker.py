@@ -1,8 +1,9 @@
-"""In-process asyncio worker for TARGET_OUTBOUND jobs.
+"""In-process asyncio worker for target and callback jobs.
 
 Uvicorn is pinned to ``--workers 1`` so this loop and the WebSocket sessions
 share one process. Job claiming still uses the database lock, which keeps a
-second process from dialing the same row.
+second process from dialing the same row. The loop claims ``TARGET_OUTBOUND``
+first, then ``CUSTOMER_CALLBACK``.
 """
 
 from __future__ import annotations
@@ -13,14 +14,16 @@ import logging
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.config import Settings
+from app.recovery import recover_on_startup
+from app.voice.callback_service import process_next_callback
 from app.voice.dialer import CallDialer
-from app.voice.outbound_service import process_next_outbound, recover_interrupted_outbound
+from app.voice.outbound_service import process_next_outbound
 
 logger = logging.getLogger("speakease.outbound")
 
 
 class OutboundWorker:
-    """Poll for one due target job, then wait until the next interval or stop."""
+    """Poll for one due target job and one due callback, then wait or stop."""
 
     def __init__(
         self,
@@ -37,16 +40,23 @@ class OutboundWorker:
     async def run(self) -> None:
         if not self._stop.is_set():
             try:
-                await asyncio.to_thread(recover_interrupted_outbound, self.factory)
+                await asyncio.to_thread(recover_on_startup, self.factory, self.settings)
             except Exception:
-                logger.exception("outbound recovery failed")
+                logger.exception("startup recovery failed")
         while not self._stop.is_set():
             try:
+                dialer = self.dialer_provider()
                 await asyncio.to_thread(
                     process_next_outbound,
                     self.settings,
                     self.factory,
-                    self.dialer_provider(),
+                    dialer,
+                )
+                await asyncio.to_thread(
+                    process_next_callback,
+                    self.settings,
+                    self.factory,
+                    dialer,
                 )
             except Exception:
                 logger.exception("outbound worker tick failed")

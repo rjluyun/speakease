@@ -24,7 +24,8 @@ from app.models import BackgroundJob
 
 JOB_TRANSITIONS: dict[JobStatus, frozenset[JobStatus]] = {
     JobStatus.PENDING: frozenset({JobStatus.IN_PROGRESS, JobStatus.CANCELLED}),
-    JobStatus.IN_PROGRESS: frozenset({JobStatus.COMPLETED, JobStatus.FAILED}),
+    # PENDING is only used to schedule a callback retry. attempt_count is kept.
+    JobStatus.IN_PROGRESS: frozenset({JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.PENDING}),
     JobStatus.COMPLETED: frozenset(),
     JobStatus.FAILED: frozenset(),
     JobStatus.CANCELLED: frozenset(),
@@ -148,6 +149,21 @@ def fail_job(job: BackgroundJob, *, now: datetime | None = None) -> None:
 
 def cancel_job(job: BackgroundJob, *, now: datetime | None = None) -> None:
     transition_job(job, JobStatus.CANCELLED, now=now)
+
+
+def reschedule_job(job: BackgroundJob, *, scheduled_at: datetime, now: datetime | None = None) -> None:
+    """Put an in-progress job back to PENDING at ``scheduled_at``.
+
+    Used for callback backoff. ``attempt_count`` stays where the claim left it
+    so the next claim is the next attempt, not a reset.
+    """
+    transition_job(job, JobStatus.PENDING, now=now)
+    job.scheduled_at = scheduled_at
+
+
+def customer_callback_idempotency_key(request_id: uuid.UUID) -> str:
+    """One callback job per request. Duplicate outcome writes reuse this key."""
+    return f"customer-callback:{request_id}"
 
 
 def _claim_postgresql(

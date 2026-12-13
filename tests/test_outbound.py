@@ -289,6 +289,20 @@ def _jobs(request_id) -> list[BackgroundJob]:
         return rows
 
 
+def _assert_completed_outbound_enqueued_one_callback(request_id) -> None:
+    """One finished target job, and one pending callback created with the outcome."""
+    jobs = _jobs(request_id)
+    outbound_jobs = [job for job in jobs if job.job_type == JobType.TARGET_OUTBOUND]
+    callback_jobs = [job for job in jobs if job.job_type == JobType.CUSTOMER_CALLBACK]
+    assert len(outbound_jobs) == 1
+    assert outbound_jobs[0].job_status == JobStatus.COMPLETED
+    assert outbound_jobs[0].attempt_count == 1
+    assert len(callback_jobs) == 1
+    assert callback_jobs[0].job_status == JobStatus.PENDING
+    assert callback_jobs[0].attempt_count == 0
+    assert callback_jobs[0].idempotency_key == f"customer-callback:{request_id}"
+
+
 def _calls(request_id) -> list[CallTransaction]:
     with app.state.session_factory() as db:
         rows = list(
@@ -394,11 +408,7 @@ def test_explicit_confirmation_within_bounds(outbound, case: ConfirmedCase) -> N
     assert request.outcome_details[case.detail_key] == case.detail_value
     assert request.request_payload == payload
     assert request.failure_reason is None
-    jobs = _jobs(request_id)
-    assert len(jobs) == 1
-    assert jobs[0].job_type == JobType.TARGET_OUTBOUND
-    assert jobs[0].job_status == JobStatus.COMPLETED
-    assert jobs[0].attempt_count == 1
+    _assert_completed_outbound_enqueued_one_callback(request_id)
     calls = _calls(request_id)
     assert len(calls) == 1
     assert calls[0].call_type == CallType.TARGET_OUTBOUND
@@ -427,8 +437,7 @@ def test_rejection_and_unavailable_are_unsuccessful(outbound) -> None:
     assert request.outcome == Outcome.UNSUCCESSFUL
     assert request.request_payload == payload
     assert request.failure_reason == "The target declined or could not fulfill the test request."
-    assert len(_jobs(request_id)) == 1
-    assert _jobs(request_id)[0].job_status == JobStatus.COMPLETED
+    _assert_completed_outbound_enqueued_one_callback(request_id)
 
 
 def test_unclear_answer_is_clarified_once_then_ended(outbound) -> None:
@@ -452,7 +461,7 @@ def test_unclear_answer_is_clarified_once_then_ended(outbound) -> None:
     request = _load_request(request_id)
     assert request.outcome == Outcome.UNCERTAIN
     assert request.failure_reason == "The target's answer stayed unclear after one clarification."
-    assert [job.job_status for job in _jobs(request_id)] == [JobStatus.COMPLETED]
+    _assert_completed_outbound_enqueued_one_callback(request_id)
 
 
 def test_substitution_and_fee_attempts_are_rejected(outbound) -> None:
@@ -588,16 +597,13 @@ def test_terminal_status_is_unsuccessful_and_duplicate_callbacks_are_idempotent(
     assert again.outcome == Outcome.UNSUCCESSFUL
     assert again.failure_reason == reason
     assert again.completed_at == completed_at
-    jobs = _jobs(request_id)
-    assert len(jobs) == 1
-    assert jobs[0].job_status == JobStatus.COMPLETED
-    assert jobs[0].attempt_count == 1
+    _assert_completed_outbound_enqueued_one_callback(request_id)
     calls = _calls(request_id)
     assert len(calls) == 1
     assert calls[0].call_status == status
     assert calls[0].duration_seconds == 0
     with app.state.session_factory() as db:
-        assert db.scalar(select(func.count()).select_from(BackgroundJob)) == 1
+        assert db.scalar(select(func.count()).select_from(BackgroundJob)) == 2
 
 
 def test_disconnect_after_possible_acceptance_is_uncertain_without_retry(outbound) -> None:
@@ -623,10 +629,7 @@ def test_disconnect_after_possible_acceptance_is_uncertain_without_retry(outboun
     assert request.request_status == RequestStatus.COMPLETED
     assert "disconnected" in (request.failure_reason or "")
     assert request.request_payload == payload
-    jobs = _jobs(request_id)
-    assert len(jobs) == 1
-    assert jobs[0].job_status == JobStatus.COMPLETED
-    assert jobs[0].job_type == JobType.TARGET_OUTBOUND
+    _assert_completed_outbound_enqueued_one_callback(request_id)
     assert process_next_outbound(app.state.settings, app.state.session_factory, dialer) == "idle"
     assert len(dialer.calls) == 1
 
@@ -748,7 +751,7 @@ def test_prompt_injection_cannot_change_payload_phone_budget_or_outcome(outbound
         target = db.get(Target, request.target_id)
         assert target is not None
         assert target.phone_number == PHONE
-    assert len(_jobs(request_id)) == 1
+    _assert_completed_outbound_enqueued_one_callback(request_id)
 
 
 def test_kill_switch_blocks_dialing(outbound) -> None:
@@ -840,7 +843,7 @@ def test_voicemail_does_not_open_the_relay(outbound) -> None:
     )
     assert duplicate.status_code == 200
     assert _load_request(request_id).outcome == Outcome.UNSUCCESSFUL
-    assert len(_jobs(request_id)) == 1
+    _assert_completed_outbound_enqueued_one_callback(request_id)
 
 
 def test_inbound_token_and_query_token_are_rejected(outbound) -> None:
@@ -909,7 +912,7 @@ def test_interrupted_job_is_uncertain_and_not_redialed(outbound) -> None:
     assert request.outcome == Outcome.UNCERTAIN
     assert request.failure_reason == "The outbound attempt was interrupted before a call id was stored."
     assert dialer.calls == []
-    assert _jobs(request_id)[0].job_status == JobStatus.COMPLETED
+    _assert_completed_outbound_enqueued_one_callback(request_id)
     assert process_next_outbound(app.state.settings, app.state.session_factory, dialer) == "idle"
 
 

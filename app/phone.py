@@ -27,6 +27,38 @@ def require_e164(number: str) -> str:
     return number
 
 
+# Twilio now sends the word "anonymous" when caller ID is withheld. Older
+# trunks spelled that status on the keypad: ANONYMOUS, RESTRICTED, BLOCKED,
+# UNKNOWN, UNAVAILABLE. Those digit strings are not a customer we can call back.
+_WITHHELD_WORDS = frozenset(
+    {"anonymous", "restricted", "unavailable", "unknown", "withheld", "blocked", "private"}
+)
+_WITHHELD_DIGITS = frozenset({"266696687", "7378742833", "2562533", "8656696", "86282452253"})
+
+
+def is_reachable_customer_number(number: object) -> bool:
+    """True when ``number`` is E.164 and not a withheld or blocked caller id.
+
+    Callbacks dial only this value. A missing, malformed, or withheld number
+    is skipped instead of handed to Twilio.
+    """
+    if not isinstance(number, str):
+        return False
+    cleaned = number.strip()
+    if not cleaned or cleaned.casefold() in _WITHHELD_WORDS:
+        return False
+    digits = re.sub(r"\D", "", cleaned)
+    if digits in _WITHHELD_DIGITS:
+        return False
+    if len(digits) == 11 and digits.startswith("1") and digits[1:] in _WITHHELD_DIGITS:
+        return False
+    try:
+        require_e164(cleaned)
+    except InvalidPhoneNumber:
+        return False
+    return True
+
+
 def mask_phone(number: str) -> str:
     """Keep a short prefix and the last four digits. Hide the rest."""
     if isinstance(number, str) and number.startswith("+") and len(number) >= 8:

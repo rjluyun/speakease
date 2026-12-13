@@ -9,6 +9,7 @@ from enum import Enum
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.enums import Outcome, ScenarioType
+from app.scenarios.callback_copy import render_callback, time_phrase
 from app.scenarios.errors import ScenarioValidationError
 from app.scenarios.guards import (
     assert_no_payment,
@@ -56,6 +57,26 @@ class RestaurantReservationOutcome(BaseModel):
     confirmed_start: datetime | None = None
     party_size: int | None = Field(default=None, ge=1, le=12)
     reason: str | None = Field(default=None, max_length=500)
+
+
+CALLBACK_INTRO = (
+    "This is SpeakEase, an AI research prototype, "
+    "calling back about your simulated restaurant reservation."
+)
+
+
+def summarize_callback(outcome: Outcome, details: dict | None) -> str:
+    """Speak the verified party size and slot, or the stored non-success."""
+    info = details or {}
+    confirmed = None
+    if outcome == Outcome.CONFIRMED:
+        slot = time_phrase(info.get("confirmed_start"))
+        party = info.get("party_size")
+        if isinstance(party, str) and party.isdigit():
+            party = int(party)
+        if slot and isinstance(party, int):
+            confirmed = f"The reservation was confirmed for a party of {party} at {slot}."
+    return render_callback(CALLBACK_INTRO, outcome, confirmed, info)
 
 
 def summarize_outbound(payload: dict, *, authorized_budget: Decimal | None = None) -> str:
@@ -153,6 +174,7 @@ registry.register(
         intake_prompt=INTAKE_PROMPT,
         outbound_prompt=OUTBOUND_PROMPT,
         summarize_outbound=summarize_outbound,
+        summarize_callback=summarize_callback,
         payload_model=RestaurantReservationPayload,
         outcome_model=RestaurantReservationOutcome,
         validate_payload=validate_payload,

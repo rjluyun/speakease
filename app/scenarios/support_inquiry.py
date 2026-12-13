@@ -7,6 +7,7 @@ from decimal import Decimal
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.enums import Outcome, ScenarioType
+from app.scenarios.callback_copy import render_callback, spoken_fragment
 from app.scenarios.errors import ScenarioValidationError
 from app.scenarios.guards import (
     assert_no_account_change,
@@ -44,6 +45,28 @@ class SupportInquiryOutcome(BaseModel):
     answer: str | None = Field(default=None, max_length=500)
     ticket_number: str | None = Field(default=None, max_length=20)
     reason: str | None = Field(default=None, max_length=500)
+
+
+CALLBACK_INTRO = (
+    "This is SpeakEase, an AI research prototype, calling back about your simulated support inquiry."
+)
+
+
+def summarize_callback(outcome: Outcome, details: dict | None) -> str:
+    """Speak the verified answer or ticket number, or the stored non-success."""
+    info = details or {}
+    confirmed = None
+    if outcome == Outcome.CONFIRMED:
+        answer = spoken_fragment(info.get("answer"))
+        ticket = spoken_fragment(info.get("ticket_number"))
+        parts: list[str] = []
+        if answer:
+            parts.append(f"The verified answer is: {answer}.")
+        if ticket:
+            parts.append(f"The verified reference number is {ticket}.")
+        if parts:
+            confirmed = "The inquiry was confirmed. " + " ".join(parts)
+    return render_callback(CALLBACK_INTRO, outcome, confirmed, info)
 
 
 def summarize_outbound(payload: dict, *, authorized_budget: Decimal | None = None) -> str:
@@ -107,6 +130,7 @@ registry.register(
         intake_prompt=INTAKE_PROMPT,
         outbound_prompt=OUTBOUND_PROMPT,
         summarize_outbound=summarize_outbound,
+        summarize_callback=summarize_callback,
         payload_model=SupportInquiryPayload,
         outcome_model=SupportInquiryOutcome,
         validate_payload=validate_payload,
