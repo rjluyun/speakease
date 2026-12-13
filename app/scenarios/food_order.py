@@ -20,6 +20,11 @@ from app.scenarios.menu import MENU_BY_ID, PizzaSize, quote_total
 from app.scenarios.registry import Scenario, registry
 
 _SCENARIO = ScenarioType.FOOD_ORDER
+INTAKE_PROMPT = (
+    "Collect a fictional name, one of margherita, pepperoni, or veggie, a size "
+    "SMALL, MEDIUM, or LARGE, a quantity from 1 to 5, and an authorized budget. "
+    "Estimated menu prices are a ceiling. Refuse extras, substitutions, and any payment."
+)
 
 
 class FoodOrderPayload(BaseModel):
@@ -113,6 +118,7 @@ registry.register(
     Scenario(
         scenario_type=_SCENARIO,
         description="Order one fictional pizza within an authorized budget. No extras or payment.",
+        intake_prompt=INTAKE_PROMPT,
         payload_model=FoodOrderPayload,
         outcome_model=FoodOrderOutcome,
         validate_payload=validate_payload,

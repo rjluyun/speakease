@@ -18,6 +18,10 @@ from app.scenarios.guards import (
 from app.scenarios.registry import Scenario, registry
 
 _SCENARIO = ScenarioType.ITEM_AVAILABILITY
+INTAKE_PROMPT = (
+    "Collect an item name and a quantity from 1 to 10. Variant, max price, and a "
+    "same-day hold under a fictional name are optional. Refuse prepayment and substitutes."
+)
 
 
 class ItemAvailabilityPayload(BaseModel):
@@ -125,6 +129,7 @@ registry.register(
     Scenario(
         scenario_type=_SCENARIO,
         description="Check stock and an optional same-day hold. No prepayment or substitutes.",
+        intake_prompt=INTAKE_PROMPT,
         payload_model=ItemAvailabilityPayload,
         outcome_model=ItemAvailabilityOutcome,
         validate_payload=validate_payload,
