@@ -18,6 +18,7 @@ class Scenario:
     intake_prompt: str
     outbound_prompt: str
     summarize_outbound: Callable[..., str]
+    summarize_callback: Callable[..., str]
     payload_model: type[BaseModel]
     outcome_model: type[BaseModel]
     validate_payload: Callable[..., BaseModel]

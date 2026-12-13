@@ -71,3 +71,9 @@ services:
         value: "1"
       - key: CALLBACK_MAX_ATTEMPTS
         value: "2"
+      - key: CALLBACK_BACKOFF_SECONDS
+        value: "60"
+      - key: CALLBACK_MACHINE_DETECTION
+        value: DetectMessageEnd
+      - key: CALLBACK_PAUSE_SECONDS
+        value: "1"

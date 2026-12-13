@@ -23,8 +23,14 @@ from sqlalchemy.orm import Session, sessionmaker
 from app import clock
 from app.config import Settings
 from app.db import write_lock
-from app.enums import CallType, JobStatus, JobType, Outcome, RequestStatus, ScenarioType
-from app.jobs import claim_next_job, complete_job, fail_job
+from app.enums import CallType, CallbackStatus, JobStatus, JobType, Outcome, RequestStatus, ScenarioType
+from app.jobs import (
+    claim_next_job,
+    complete_job,
+    customer_callback_idempotency_key,
+    enqueue_job,
+    fail_job,
+)
 from app.jsonutil import to_jsonable
 from app.models import BackgroundJob, CallTransaction, ServiceRequest, Target
 from app.phone import mask_phone, require_e164
@@ -314,6 +320,7 @@ def build_outbound_status(
         if request.request_status == RequestStatus.COMPLETED:
             _touch_call(call, status, duration)
             _complete_open_job(db, request.request_id)
+            _enqueue_customer_callback(db, request)
             db.commit()
             return WebhookResult(200, "ok", "text/plain")
         if request.request_status != RequestStatus.CALLING_TARGET:
@@ -410,6 +417,7 @@ def finalize_outbound_call(
         if request.request_status == RequestStatus.COMPLETED:
             _touch_call(call, call_status, None)
             _complete_open_job(db, request.request_id)
+            _enqueue_customer_callback(db, request)
             db.commit()
             return False
         if request.request_status != RequestStatus.CALLING_TARGET:
@@ -495,6 +503,25 @@ def _finish_request(
         call.updated_at = now
     if job is not None and job.job_status == JobStatus.IN_PROGRESS:
         complete_job(job, now=now)
+    _enqueue_customer_callback(db, request)
+
+
+def _enqueue_customer_callback(db: Session, request: ServiceRequest) -> None:
+    """Queue one customer callback in the same transaction as the outcome.
+
+    The idempotency key is ``customer-callback:{request_id}``. A repeated
+    status callback returns the existing job instead of inserting another.
+    """
+    if request.request_status != RequestStatus.COMPLETED or request.outcome is None:
+        return
+    if request.callback_status != CallbackStatus.PENDING:
+        return
+    enqueue_job(
+        db,
+        request_id=request.request_id,
+        job_type=JobType.CUSTOMER_CALLBACK,
+        idempotency_key=customer_callback_idempotency_key(request.request_id),
+    )
 
 
 def _outcome_details(

@@ -9,6 +9,7 @@ from enum import Enum
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.enums import Outcome, ScenarioType
+from app.scenarios.callback_copy import render_callback, spoken_fragment, time_phrase
 from app.scenarios.errors import ScenarioValidationError
 from app.scenarios.guards import (
     assert_no_payment,
@@ -59,6 +60,24 @@ class AppointmentBookingOutcome(BaseModel):
     confirmed_start: datetime | None = None
     consultation_type: ConsultationType | None = None
     reason: str | None = Field(default=None, max_length=500)
+
+
+CALLBACK_INTRO = (
+    "This is SpeakEase, an AI research prototype, calling back about your simulated appointment test."
+)
+
+
+def summarize_callback(outcome: Outcome, details: dict | None) -> str:
+    """Speak the verified slot inside the approved window, or the stored non-success."""
+    info = details or {}
+    confirmed = None
+    if outcome == Outcome.CONFIRMED:
+        slot = time_phrase(info.get("confirmed_start"))
+        kind = spoken_fragment(info.get("consultation_type")).replace("_", " ").lower()
+        if slot:
+            kind_bit = f" for a {kind}" if kind else ""
+            confirmed = f"The appointment was confirmed{kind_bit} at {slot}."
+    return render_callback(CALLBACK_INTRO, outcome, confirmed, info)
 
 
 def summarize_outbound(payload: dict, *, authorized_budget: Decimal | None = None) -> str:
@@ -166,6 +185,7 @@ registry.register(
         intake_prompt=INTAKE_PROMPT,
         outbound_prompt=OUTBOUND_PROMPT,
         summarize_outbound=summarize_outbound,
+        summarize_callback=summarize_callback,
         payload_model=AppointmentBookingPayload,
         outcome_model=AppointmentBookingOutcome,
         validate_payload=validate_payload,

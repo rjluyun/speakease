@@ -7,6 +7,7 @@ from decimal import Decimal
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.enums import Outcome, ScenarioType
+from app.scenarios.callback_copy import money_phrase, render_callback
 from app.scenarios.errors import ScenarioValidationError
 from app.scenarios.guards import (
     assert_no_payment,
@@ -46,6 +47,26 @@ class ItemAvailabilityOutcome(BaseModel):
     unit_price: Decimal | None = Field(default=None, gt=0)
     hold_placed: bool | None = None
     reason: str | None = Field(default=None, max_length=500)
+
+
+CALLBACK_INTRO = (
+    "This is SpeakEase, an AI research prototype, calling back about your simulated stock check."
+)
+
+
+def summarize_callback(outcome: Outcome, details: dict | None) -> str:
+    """Speak verified stock, price, and hold, or the stored non-success."""
+    info = details or {}
+    confirmed = None
+    if outcome == Outcome.CONFIRMED:
+        price = money_phrase(info.get("unit_price"))
+        if info.get("in_stock") is True and price is not None:
+            if info.get("hold_placed") is True:
+                hold = " A same-day hold was confirmed."
+            else:
+                hold = " No hold was placed."
+            confirmed = f"The item is in stock. The verified unit price is {price}.{hold}"
+    return render_callback(CALLBACK_INTRO, outcome, confirmed, info)
 
 
 def summarize_outbound(payload: dict, *, authorized_budget: Decimal | None = None) -> str:
@@ -157,6 +178,7 @@ registry.register(
         intake_prompt=INTAKE_PROMPT,
         outbound_prompt=OUTBOUND_PROMPT,
         summarize_outbound=summarize_outbound,
+        summarize_callback=summarize_callback,
         payload_model=ItemAvailabilityPayload,
         outcome_model=ItemAvailabilityOutcome,
         validate_payload=validate_payload,
