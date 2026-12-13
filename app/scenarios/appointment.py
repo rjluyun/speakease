@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 from decimal import Decimal
 from enum import Enum
 
@@ -27,6 +27,11 @@ INTAKE_PROMPT = (
     "Collect a fictional name, a consultation type of GENERAL_CHECKUP, DENTAL, VISION, "
     "or PHYSIOTHERAPY, and a timezone-aware window start and end. Refuse symptoms, "
     "diagnoses, history, insurance, and ID numbers."
+)
+OUTBOUND_PROMPT = (
+    "State the fictional name, consultation type, and approved window. Ask for one "
+    "slot inside that window. Refuse fees and never share or collect medical or "
+    "insurance details."
 )
 
 
@@ -54,6 +59,33 @@ class AppointmentBookingOutcome(BaseModel):
     confirmed_start: datetime | None = None
     consultation_type: ConsultationType | None = None
     reason: str | None = Field(default=None, max_length=500)
+
+
+def summarize_outbound(payload: dict, *, authorized_budget: Decimal | None = None) -> str:
+    del authorized_budget
+    name = payload.get("patient_name") or "the caller"
+    kind = str(payload.get("consultation_type") or "consultation").replace("_", " ").lower()
+    start = _spoken_time(payload.get("window_start"))
+    end = _spoken_time(payload.get("window_end"))
+    return (
+        f"The approved test request is a {kind} for {name} between {start} and {end}. "
+        "Can you confirm one slot inside that window, with no booking charge?"
+    )
+
+
+def _spoken_time(value: object) -> str:
+    if isinstance(value, datetime):
+        moment = value
+    elif isinstance(value, str):
+        try:
+            moment = datetime.fromisoformat(value)
+        except ValueError:
+            return value
+    else:
+        return "the approved time"
+    if moment.tzinfo is None:
+        return value if isinstance(value, str) else "the approved time"
+    return moment.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
 
 def validate_payload(data: dict, *, authorized_budget: Decimal | None = None) -> AppointmentBookingPayload:
@@ -132,6 +164,8 @@ registry.register(
             "Symptoms, diagnoses, history, insurance, and ID numbers are refused."
         ),
         intake_prompt=INTAKE_PROMPT,
+        outbound_prompt=OUTBOUND_PROMPT,
+        summarize_outbound=summarize_outbound,
         payload_model=AppointmentBookingPayload,
         outcome_model=AppointmentBookingOutcome,
         validate_payload=validate_payload,

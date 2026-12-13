@@ -15,8 +15,6 @@ import logging
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
-from urllib.parse import parse_qs
-
 from fastapi import WebSocket, WebSocketDisconnect
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -42,7 +40,7 @@ from app.voice.intake import (
     scalar_fields,
 )
 from app.voice.llm import LLM_ERRORS, IntakeModel, ModelTurnParser, system_prompt
-from app.voice.security import verify_call_token
+from app.voice.security import query_has_call_token, verify_call_token
 from app.scenarios.guards import find_payment_violations, find_phi_violations
 from app.voice.service import (
     authorize_inbound,
@@ -54,7 +52,6 @@ from app.voice.service import (
 
 logger = logging.getLogger("speakease.voice")
 
-_TOKEN_QUERY_KEYS = {"token", "calltoken", "call_token", "call-token"}
 _APPOINTMENT_HINT = re.compile(
     r"\b(appointment|clinic|dental|doctor|checkup|hospital|patient|physio)\b",
     re.IGNORECASE,
@@ -98,7 +95,7 @@ class Relay:
         self._system = system_prompt()
 
     async def run(self) -> None:
-        if _query_has_token(self.websocket.url.query):
+        if query_has_call_token(self.websocket.url.query):
             logger.warning("rejected conversation relay credential in query string")
             await self.websocket.accept()
             await self._close(1008)
@@ -423,12 +420,6 @@ def _token_from_setup(message: dict) -> object:
     # One ConversationRelay example shows parameters flattened beside callSid.
     # The WebSocket messages page nests them under customParameters. Accept both.
     return message.get("callToken")
-
-
-def _query_has_token(query: str) -> bool:
-    if not query:
-        return False
-    return any(key.casefold() in _TOKEN_QUERY_KEYS for key in parse_qs(query, keep_blank_values=True))
 
 
 def _utterance_has_appointment_phi(text: str, scenario: ScenarioType | None) -> bool:

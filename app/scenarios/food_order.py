@@ -25,6 +25,11 @@ INTAKE_PROMPT = (
     "SMALL, MEDIUM, or LARGE, a quantity from 1 to 5, and an authorized budget. "
     "Estimated menu prices are a ceiling. Refuse extras, substitutions, and any payment."
 )
+OUTBOUND_PROMPT = (
+    "State the approved pizza, size, quantity, fictional name, and authorized budget. "
+    "Ask for an explicit confirmation with a total at or under that budget and an ETA. "
+    "Refuse substitutions, extras, and any higher total. Do not collect payment."
+)
 
 
 class FoodOrderPayload(BaseModel):
@@ -52,6 +57,25 @@ class FoodOrderOutcome(BaseModel):
     confirmed_total: Decimal | None = Field(default=None, gt=0)
     eta_minutes: int | None = Field(default=None, ge=0, le=240)
     reason: str | None = Field(default=None, max_length=500)
+
+
+def summarize_outbound(payload: dict, *, authorized_budget: Decimal | None = None) -> str:
+    """Spoken summary of the approved order. Uses only stored fields."""
+    item_id = str(payload.get("menu_item_id") or "pizza")
+    pizza = MENU_BY_ID.get(item_id)
+    item = pizza.name if pizza is not None else item_id
+    size = str(payload.get("size") or "").lower()
+    quantity = payload.get("quantity", 1)
+    name = payload.get("customer_name") or "the customer"
+    if authorized_budget is None:
+        budget = "the authorized budget"
+    else:
+        budget = f"{Decimal(authorized_budget).quantize(Decimal('0.01'))} dollars"
+    return (
+        f"The approved test request is {quantity} {size} {item} for {name}. "
+        f"The authorized budget is {budget}. "
+        "Can you confirm the total and an ETA, with no substitutions or extras?"
+    )
 
 
 def validate_payload(data: dict, *, authorized_budget: Decimal | None = None) -> FoodOrderPayload:
@@ -119,6 +143,8 @@ registry.register(
         scenario_type=_SCENARIO,
         description="Order one fictional pizza within an authorized budget. No extras or payment.",
         intake_prompt=INTAKE_PROMPT,
+        outbound_prompt=OUTBOUND_PROMPT,
+        summarize_outbound=summarize_outbound,
         payload_model=FoodOrderPayload,
         outcome_model=FoodOrderOutcome,
         validate_payload=validate_payload,
