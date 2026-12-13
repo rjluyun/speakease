@@ -24,6 +24,10 @@ INTAKE_PROMPT = (
     "Collect a fictional name, one question, and a short fictional reference id that "
     "contains a letter. Refuse account changes, password resets, and fees."
 )
+OUTBOUND_PROMPT = (
+    "State the approved question and fictional reference. Ask for a verified answer "
+    "or a ticket number. Refuse account changes and fees."
+)
 
 
 class SupportInquiryPayload(BaseModel):
@@ -40,6 +44,17 @@ class SupportInquiryOutcome(BaseModel):
     answer: str | None = Field(default=None, max_length=500)
     ticket_number: str | None = Field(default=None, max_length=20)
     reason: str | None = Field(default=None, max_length=500)
+
+
+def summarize_outbound(payload: dict, *, authorized_budget: Decimal | None = None) -> str:
+    del authorized_budget
+    name = payload.get("customer_name") or "the caller"
+    reference = payload.get("reference_id") or "the fictional reference"
+    question = payload.get("question") or "the approved question"
+    return (
+        f"The approved test question from {name}, reference {reference}, is: {question} "
+        "Can you confirm an answer or a ticket number, with no account changes?"
+    )
 
 
 def validate_payload(data: dict, *, authorized_budget: Decimal | None = None) -> SupportInquiryPayload:
@@ -90,6 +105,8 @@ registry.register(
         scenario_type=_SCENARIO,
         description="Ask one approved support question with a fictional reference. No account changes or fees.",
         intake_prompt=INTAKE_PROMPT,
+        outbound_prompt=OUTBOUND_PROMPT,
+        summarize_outbound=summarize_outbound,
         payload_model=SupportInquiryPayload,
         outcome_model=SupportInquiryOutcome,
         validate_payload=validate_payload,

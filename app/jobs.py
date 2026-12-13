@@ -42,9 +42,13 @@ class JobIdempotencyConflict(Exception):
     """The idempotency key already belongs to a different request or job type."""
 
 
-def postgres_claim_statement(now: datetime):
-    """SELECT used to claim the next due job on PostgreSQL."""
-    return (
+def postgres_claim_statement(now: datetime, job_type: JobType | None = None):
+    """SELECT used to claim the next due job on PostgreSQL.
+
+    ``job_type`` limits the claim to one kind of work. The outbound worker
+    passes ``TARGET_OUTBOUND`` so a later callback job stays pending.
+    """
+    statement = (
         select(BackgroundJob)
         .where(BackgroundJob.job_status == JobStatus.PENDING)
         .where(BackgroundJob.scheduled_at <= now)
@@ -52,6 +56,9 @@ def postgres_claim_statement(now: datetime):
         .limit(1)
         .with_for_update(skip_locked=True)
     )
+    if job_type is not None:
+        statement = statement.where(BackgroundJob.job_type == job_type)
+    return statement
 
 
 def enqueue_job(
@@ -99,11 +106,17 @@ def enqueue_job(
     return job
 
 
-def claim_next_job(session: Session, *, now: datetime | None = None) -> BackgroundJob | None:
+def claim_next_job(
+    session: Session,
+    *,
+    now: datetime | None = None,
+    job_type: JobType | None = None,
+) -> BackgroundJob | None:
     """Claim the oldest due PENDING job, or return None.
 
     The caller owns the transaction. On PostgreSQL the row lock is held until
     commit, and skip-locked lets the next worker take a different job.
+    ``job_type`` keeps a worker from claiming a different kind of job.
     """
     moment = now or utcnow()
     # Status changes made earlier in this transaction must hit the database
@@ -111,9 +124,9 @@ def claim_next_job(session: Session, *, now: datetime | None = None) -> Backgrou
     session.flush()
     dialect = session.get_bind().dialect.name
     if dialect == "postgresql":
-        return _claim_postgresql(session, moment)
+        return _claim_postgresql(session, moment, job_type)
     if dialect == "sqlite":
-        return _claim_sqlite(session, moment)
+        return _claim_sqlite(session, moment, job_type)
     raise RuntimeError(f"Unsupported database dialect for job claiming: {dialect}")
 
 
@@ -137,8 +150,12 @@ def cancel_job(job: BackgroundJob, *, now: datetime | None = None) -> None:
     transition_job(job, JobStatus.CANCELLED, now=now)
 
 
-def _claim_postgresql(session: Session, now: datetime) -> BackgroundJob | None:
-    job = session.scalars(postgres_claim_statement(now)).first()
+def _claim_postgresql(
+    session: Session,
+    now: datetime,
+    job_type: JobType | None,
+) -> BackgroundJob | None:
+    job = session.scalars(postgres_claim_statement(now, job_type)).first()
     if job is None:
         return None
     job.attempt_count += 1
@@ -147,19 +164,30 @@ def _claim_postgresql(session: Session, now: datetime) -> BackgroundJob | None:
     return job
 
 
-def _claim_sqlite(session: Session, now: datetime) -> BackgroundJob | None:
-    due_id = (
+def _claim_sqlite(
+    session: Session,
+    now: datetime,
+    job_type: JobType | None,
+) -> BackgroundJob | None:
+    due = (
         select(BackgroundJob.job_id)
         .where(BackgroundJob.job_status == JobStatus.PENDING)
         .where(BackgroundJob.scheduled_at <= now)
         .order_by(BackgroundJob.scheduled_at.asc(), BackgroundJob.job_id.asc())
         .limit(1)
-        .scalar_subquery()
     )
-    claimed_id = session.execute(
+    if job_type is not None:
+        due = due.where(BackgroundJob.job_type == job_type)
+    due_id = due.scalar_subquery()
+    claimed = (
         update(BackgroundJob)
         .where(BackgroundJob.job_id == due_id)
         .where(BackgroundJob.job_status == JobStatus.PENDING)
+    )
+    if job_type is not None:
+        claimed = claimed.where(BackgroundJob.job_type == job_type)
+    claimed_id = session.execute(
+        claimed
         .values(
             job_status=JobStatus.IN_PROGRESS,
             attempt_count=BackgroundJob.attempt_count + 1,

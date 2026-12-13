@@ -18,16 +18,19 @@ import hmac
 import json
 import secrets
 from datetime import datetime
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from twilio.request_validator import RequestValidator, get_signature_algorithm
 
 from app import clock
 
 _TOKEN_VERSION = 1
-_PURPOSE = "inbound"
+INBOUND_TOKEN_PURPOSE = "inbound"
+OUTBOUND_TOKEN_PURPOSE = "outbound"
+_PURPOSES = frozenset({INBOUND_TOKEN_PURPOSE, OUTBOUND_TOKEN_PURPOSE})
 _SKEW_SECONDS = 5
 _MAX_TOKEN_LENGTH = 500
+_TOKEN_QUERY_KEYS = {"token", "calltoken", "call_token", "call-token"}
 
 
 def first_header(value: str | None) -> str | None:
@@ -112,16 +115,25 @@ def twilio_signature_is_valid(
     return bool(validator.validate(url, params, signature, algorithm=algorithm))
 
 
-def issue_call_token(call_sid: str, secret: str, *, ttl_seconds: int, now: datetime | None = None) -> str:
-    """Sign a short-lived token that is only valid for ``call_sid``."""
+def issue_call_token(
+    call_sid: str,
+    secret: str,
+    *,
+    ttl_seconds: int,
+    now: datetime | None = None,
+    purpose: str = INBOUND_TOKEN_PURPOSE,
+) -> str:
+    """Sign a short-lived token that is only valid for ``call_sid`` and ``purpose``."""
     if not secret:
         raise ValueError("A signing secret is required")
+    if purpose not in _PURPOSES:
+        raise ValueError("Unsupported call token purpose")
     moment = now or clock.utcnow()
     payload = {
         "v": _TOKEN_VERSION,
         "sid": call_sid,
         "exp": int(moment.timestamp()) + int(ttl_seconds),
-        "pur": _PURPOSE,
+        "pur": purpose,
         "nonce": secrets.token_hex(8),
     }
     body = _b64encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode())
@@ -135,8 +147,12 @@ def verify_call_token(
     secret: str,
     *,
     now: datetime | None = None,
+    purpose: str = INBOUND_TOKEN_PURPOSE,
 ) -> bool:
-    """Return True when ``token`` is signed, unexpired, and bound to ``call_sid``."""
+    """Return True when ``token`` is signed, unexpired, and bound to ``call_sid``.
+
+    ``purpose`` keeps an inbound customer token from opening the outbound socket.
+    """
     if not secret or not isinstance(token, str) or not isinstance(call_sid, str):
         return False
     if not token or len(token) > _MAX_TOKEN_LENGTH or "." not in token:
@@ -153,7 +169,7 @@ def verify_call_token(
         return False
     if not isinstance(payload, dict):
         return False
-    if payload.get("v") != _TOKEN_VERSION or payload.get("pur") != _PURPOSE:
+    if payload.get("v") != _TOKEN_VERSION or payload.get("pur") != purpose:
         return False
     if payload.get("sid") != call_sid:
         return False
@@ -164,6 +180,13 @@ def verify_call_token(
     if exp < int(moment.timestamp()) - _SKEW_SECONDS:
         return False
     return True
+
+
+def query_has_call_token(query: str) -> bool:
+    """True when the socket URL carries a token. Those requests are rejected."""
+    if not query:
+        return False
+    return any(key.casefold() in _TOKEN_QUERY_KEYS for key in parse_qs(query, keep_blank_values=True))
 
 
 def _b64encode(data: bytes) -> str:

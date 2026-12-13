@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import logging
 import re
-import threading
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -21,6 +20,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app import clock
 from app.config import Settings
+from app.db import write_lock as _DB_LOCK
 from app.enums import CallType, CallbackStatus, JobType, RequestStatus, ScenarioType
 from app.jobs import enqueue_job
 from app.jsonutil import to_jsonable
@@ -42,8 +42,6 @@ from app.voice.twiml import conversation_relay_twiml, say_and_hangup
 logger = logging.getLogger("speakease.voice")
 
 _CALL_SID = re.compile(r"^CA[0-9a-fA-F]{32}$")
-# One SQLite connection is shared by the webhook and the socket tasks.
-_DB_LOCK = threading.Lock()
 
 
 @dataclass(frozen=True)

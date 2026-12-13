@@ -22,6 +22,10 @@ INTAKE_PROMPT = (
     "Collect an item name and a quantity from 1 to 10. Variant, max price, and a "
     "same-day hold under a fictional name are optional. Refuse prepayment and substitutes."
 )
+OUTBOUND_PROMPT = (
+    "State the item, variant, quantity, optional max price, and whether a hold was "
+    "requested. Ask for stock and price. Refuse prepayment and substitutes."
+)
 
 
 class ItemAvailabilityPayload(BaseModel):
@@ -42,6 +46,27 @@ class ItemAvailabilityOutcome(BaseModel):
     unit_price: Decimal | None = Field(default=None, gt=0)
     hold_placed: bool | None = None
     reason: str | None = Field(default=None, max_length=500)
+
+
+def summarize_outbound(payload: dict, *, authorized_budget: Decimal | None = None) -> str:
+    del authorized_budget
+    item = payload.get("item_name") or "the item"
+    quantity = payload.get("quantity", 1)
+    variant = payload.get("variant")
+    variant_text = f", variant {variant}" if variant else ""
+    if payload.get("max_price") is None:
+        price = ""
+    else:
+        amount = Decimal(str(payload["max_price"])).quantize(Decimal("0.01"))
+        price = f" at or under {amount} dollars"
+    if payload.get("request_hold"):
+        hold = f" Please hold it today under {payload.get('hold_name') or 'the fictional name'}."
+    else:
+        hold = " Do not place a hold."
+    return (
+        f"The approved test request is {quantity} of {item}{variant_text}{price}.{hold} "
+        "Can you confirm stock and the price?"
+    )
 
 
 def validate_payload(data: dict, *, authorized_budget: Decimal | None = None) -> ItemAvailabilityPayload:
@@ -130,6 +155,8 @@ registry.register(
         scenario_type=_SCENARIO,
         description="Check stock and an optional same-day hold. No prepayment or substitutes.",
         intake_prompt=INTAKE_PROMPT,
+        outbound_prompt=OUTBOUND_PROMPT,
+        summarize_outbound=summarize_outbound,
         payload_model=ItemAvailabilityPayload,
         outcome_model=ItemAvailabilityOutcome,
         validate_payload=validate_payload,

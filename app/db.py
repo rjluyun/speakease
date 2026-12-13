@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+import threading
+
 from sqlalchemy import create_engine, event
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
 _SQLITE_MEMORY = {"sqlite://", "sqlite:///:memory:"}
+
+# SQLite tests share one connection. The inbound webhook, the sockets, and the
+# outbound worker take this lock around each transaction so those writers do
+# not interleave. Postgres row locks still decide which job is claimed.
+write_lock = threading.Lock()
 
 
 def normalize_database_url(url: str) -> str:

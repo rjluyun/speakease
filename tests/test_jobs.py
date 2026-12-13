@@ -131,6 +131,30 @@ def test_terminal_jobs_are_not_reclaimed(session: Session) -> None:
         complete_job(job)
 
 
+def test_claim_can_filter_by_job_type(session: Session) -> None:
+    request = _request(session)
+    callback = enqueue_job(
+        session,
+        request_id=request.request_id,
+        job_type=JobType.CUSTOMER_CALLBACK,
+        idempotency_key="callback-first",
+        scheduled_at=NOW - timedelta(minutes=5),
+    )
+    target = enqueue_job(
+        session,
+        request_id=request.request_id,
+        job_type=JobType.TARGET_OUTBOUND,
+        idempotency_key="target-second",
+        scheduled_at=NOW,
+    )
+    session.flush()
+    claimed = claim_next_job(session, now=NOW, job_type=JobType.TARGET_OUTBOUND)
+    assert claimed is not None
+    assert claimed.job_id == target.job_id
+    assert callback.job_status == JobStatus.PENDING
+    assert claim_next_job(session, now=NOW, job_type=JobType.TARGET_OUTBOUND) is None
+
+
 def test_completed_job_stays_completed(session: Session) -> None:
     request = _request(session)
     enqueue_job(

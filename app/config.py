@@ -57,6 +57,11 @@ class Settings(BaseSettings):
     ws_token_ttl_seconds: int = Field(default=120, ge=30, le=300)
     inbound_silence_seconds: float = Field(default=15.0, ge=5.0, le=60.0)
     inbound_silence_prompts: int = Field(default=1, ge=0, le=2)
+    # How often the in-process worker looks for a due TARGET_OUTBOUND job.
+    outbound_poll_seconds: float = Field(default=2.0, ge=0.2, le=120.0)
+    # Twilio ring timeout. Busy, no-answer, failed, and canceled arrive as status callbacks.
+    outbound_ring_timeout_seconds: int = Field(default=20, ge=5, le=600)
+    outbound_worker_enabled: bool = True
 
     max_call_duration_seconds: int = Field(default=180, ge=30, le=900)
     daily_request_cap: int = Field(default=25, ge=1, le=10_000)

@@ -11,6 +11,9 @@ from xml.sax.saxutils import quoteattr
 
 INBOUND_PATH = "/twilio/voice/inbound"
 RELAY_PATH = "/twilio/conversation-relay"
+OUTBOUND_TWIML_PATH = "/twilio/voice/outbound"
+OUTBOUND_STATUS_PATH = "/twilio/voice/outbound/status"
+OUTBOUND_RELAY_PATH = "/twilio/conversation-relay/outbound"
 
 # Spoken by Twilio as welcomeGreeting, before the model talks.
 DISCLOSURE = (
@@ -54,6 +57,44 @@ def conversation_relay_twiml(*, public_base_url: str, token: str) -> str:
         f"<Parameter name=\"callToken\" value={quoteattr(token)}/>"
         "</ConversationRelay></Connect></Response>"
     )
+
+
+OUTBOUND_GREETING = (
+    "This is SpeakEase, an automated AI making a simulated test call. "
+    "This is not a real order, booking, payment, or medical inquiry."
+)
+
+
+def outbound_websocket_url(public_base_url: str) -> str:
+    parsed = urlparse(public_base_url)
+    scheme = "wss" if parsed.scheme == "https" else "ws"
+    return f"{scheme}://{parsed.netloc}{OUTBOUND_RELAY_PATH}"
+
+
+def outbound_conversation_relay_twiml(*, public_base_url: str, token: str) -> str:
+    """TwiML for the target leg. The token is a parameter, not a query string."""
+    url = outbound_websocket_url(public_base_url)
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        "<Response><Connect>"
+        "<ConversationRelay "
+        f"url={quoteattr(url)} "
+        f"welcomeGreeting={quoteattr(OUTBOUND_GREETING)} "
+        'welcomeGreetingInterruptible="any" '
+        'language="en-US" '
+        'ttsProvider="Google" '
+        'voice="en-US-Chirp3-HD-Aoede" '
+        'transcriptionProvider="Deepgram" '
+        'speechTimeout="auto" '
+        'interruptible="any" '
+        f"hints={quoteattr(_HINTS)}>"
+        f"<Parameter name=\"callToken\" value={quoteattr(token)}/>"
+        "</ConversationRelay></Connect></Response>"
+    )
+
+
+def hangup() -> str:
+    return '<?xml version="1.0" encoding="UTF-8"?><Response><Hangup/></Response>'
 
 
 def say_and_hangup(message: str) -> str:
