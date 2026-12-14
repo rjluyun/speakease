@@ -77,3 +77,13 @@ services:
         value: DetectMessageEnd
       - key: CALLBACK_PAUSE_SECONDS
         value: "1"
+      - key: ADMIN_PASSWORD_HASH
+        sync: false
+      - key: ADMIN_SESSION_SECRET
+        sync: false
+      - key: ADMIN_SESSION_TTL_SECONDS
+        value: "28800"
+      - key: ADMIN_LOGIN_MAX_FAILURES
+        value: "5"
+      - key: ADMIN_LOGIN_WINDOW_SECONDS
+        value: "900"

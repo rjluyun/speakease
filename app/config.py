@@ -9,6 +9,7 @@ from urllib.parse import urlparse
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from app.admin.passwords import password_hash_is_valid
 from app.db import normalize_database_url
 from app.enums import ScenarioType
 from app.phone import require_e164
@@ -74,6 +75,14 @@ class Settings(BaseSettings):
     # DetectMessageEnd waits for the voicemail beep before Twilio fetches TwiML.
     callback_machine_detection: MachineDetectionMode = "DetectMessageEnd"
     callback_pause_seconds: int = Field(default=1, ge=1, le=5)
+
+    # Read-only /admin. Login is denied unless both secrets are set.
+    # ADMIN_PASSWORD_HASH is a pbkdf2_sha256 hash, never the password itself.
+    admin_password_hash: SecretStr | None = None
+    admin_session_secret: SecretStr | None = None
+    admin_session_ttl_seconds: int = Field(default=28_800, ge=60, le=604_800)
+    admin_login_max_failures: int = Field(default=5, ge=1, le=50)
+    admin_login_window_seconds: int = Field(default=900, ge=30, le=86_400)
 
     @field_validator(
         "test_target_phone_food_order",
@@ -150,6 +159,37 @@ class Settings(BaseSettings):
     def blank_secret_to_none(cls, value: object) -> object:
         if value is None or (isinstance(value, str) and value.strip() == ""):
             return None
+        return value
+
+    @field_validator("admin_password_hash", "admin_session_secret", mode="before")
+    @classmethod
+    def blank_admin_secret(cls, value: object) -> object:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            stripped = value.strip()
+            return stripped or None
+        return value
+
+    @field_validator("admin_password_hash")
+    @classmethod
+    def admin_hash_format(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is None:
+            return None
+        if not password_hash_is_valid(value.get_secret_value()):
+            raise ValueError(
+                "ADMIN_PASSWORD_HASH must be a pbkdf2_sha256 hash with at least 100000 iterations"
+            )
+        return value
+
+    @field_validator("admin_session_secret")
+    @classmethod
+    def admin_session_secret_length(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is None:
+            return None
+        length = len(value.get_secret_value())
+        if length < 16 or length > 256:
+            raise ValueError("ADMIN_SESSION_SECRET must be 16 to 256 characters")
         return value
 
     @model_validator(mode="after")

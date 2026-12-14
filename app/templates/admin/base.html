@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <title>{% block title %}SpeakEase admin{% endblock %}</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --ink: #1c1917;
+      --muted: #57534e;
+      --line: #e7e5e4;
+      --paper: #fafaf9;
+      --card: #ffffff;
+      --accent: #1d4ed8;
+      --danger: #b91c1c;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font: 15px/1.45 "Segoe UI", Helvetica, Arial, sans-serif;
+      color: var(--ink);
+      background: var(--paper);
+    }
+    header, main { width: min(1120px, calc(100% - 2rem)); margin: 0 auto; }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 1rem;
+      padding: 1.25rem 0 0.5rem;
+    }
+    .brand { margin: 0; font-size: 1.25rem; font-weight: 650; }
+    .tag { margin: 0.15rem 0 0; color: var(--muted); font-size: 0.85rem; }
+    main { padding-bottom: 2.5rem; }
+    h1 { font-size: 1.35rem; margin: 0.5rem 0; }
+    form.login, form.filters, .card, .errors {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 10px;
+    }
+    form.login { max-width: 26rem; padding: 1.25rem; display: grid; gap: 0.75rem; }
+    label { display: grid; gap: 0.25rem; font-size: 0.85rem; color: var(--muted); }
+    input, select, button {
+      font: inherit;
+      color: var(--ink);
+    }
+    input, select {
+      padding: 0.45rem 0.55rem;
+      border: 1px solid #d6d3d1;
+      border-radius: 6px;
+      background: #fff;
+    }
+    button, .button {
+      padding: 0.45rem 0.8rem;
+      border-radius: 6px;
+      border: 1px solid var(--accent);
+      background: var(--accent);
+      color: #fff;
+      cursor: pointer;
+      text-decoration: none;
+    }
+    button.secondary, a.button.secondary {
+      background: #fff;
+      color: var(--ink);
+      border-color: #d6d3d1;
+    }
+    .error, .errors { color: var(--danger); }
+    .errors { padding: 0.75rem 1rem; margin: 0 0 1rem; }
+    .errors li { margin: 0.2rem 0; }
+    .note { color: var(--muted); font-size: 0.9rem; }
+    form.filters {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr));
+      gap: 0.75rem;
+      padding: 1rem;
+      margin: 1rem 0;
+      align-items: end;
+    }
+    form.filters label { min-width: 0; }
+    form.filters input,
+    form.filters select { width: 100%; min-width: 0; max-width: 100%; }
+    .filter-actions { display: flex; gap: 0.5rem; align-items: center; }
+    .metrics {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(8.5rem, 1fr));
+      gap: 0.6rem;
+      padding: 0;
+      margin: 0 0 1rem;
+      list-style: none;
+    }
+    .metrics li {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 0.7rem 0.8rem;
+    }
+    .metrics span { display: block; color: var(--muted); font-size: 0.78rem; }
+    .metrics strong { font-size: 1.35rem; }
+    table { width: 100%; border-collapse: collapse; background: var(--card); }
+    th, td { text-align: left; padding: 0.45rem 0.55rem; border-bottom: 1px solid var(--line); font-size: 0.88rem; }
+    th { color: var(--muted); font-weight: 600; }
+    .scroll { overflow-x: auto; border: 1px solid var(--line); border-radius: 10px; background: var(--card); }
+    details.request { border-bottom: 1px solid var(--line); }
+    details.request > summary {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr));
+      gap: 0.45rem 0.85rem;
+      align-items: start;
+      min-width: 0;
+      padding: 0.8rem 0.9rem;
+      cursor: pointer;
+    }
+    details.request > summary:hover { background: #f5f5f4; }
+    .k { display: block; color: var(--muted); font-size: 0.72rem; font-weight: 650; }
+    .wide { grid-column: 1 / -1; }
+    code { word-break: break-all; }
+    .detail { padding: 0.4rem 0.9rem 1rem; background: #f5f5f4; }
+    .legs { display: grid; grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr)); gap: 0.75rem; }
+    .leg, .outcome {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 0.7rem 0.8rem;
+    }
+    .leg h3, .outcome h3 { margin: 0 0 0.4rem; font-size: 0.95rem; }
+    .leg p, .outcome p { margin: 0.2rem 0; }
+    dl { display: grid; grid-template-columns: 8rem 1fr; gap: 0.2rem 0.6rem; margin: 0.4rem 0 0; }
+    dt { color: var(--muted); }
+    dd { margin: 0; }
+    .badge, .phone { font-variant-numeric: tabular-nums; }
+    .badge {
+      display: inline-block;
+      padding: 0.05rem 0.4rem;
+      border-radius: 999px;
+      background: #e7e5e4;
+      font-size: 0.78rem;
+    }
+    .badge.confirmed { background: #dcfce7; }
+    .badge.unsuccessful { background: #fee2e2; }
+    .badge.uncertain { background: #fef3c7; }
+    code { font-size: 0.78rem; }
+    .empty { padding: 1rem; margin: 0; }
+    footer { color: var(--muted); font-size: 0.8rem; margin-top: 1.5rem; }
+    @media (max-width: 720px) {
+      table.scenario thead { display: none; }
+      table.scenario tr {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 0.15rem 0.75rem;
+        padding: 0.65rem 0.7rem;
+        border-bottom: 1px solid var(--line);
+      }
+      table.scenario td { border: 0; padding: 0.1rem 0; }
+      table.scenario td::before {
+        content: attr(data-label);
+        display: block;
+        color: var(--muted);
+        font-size: 0.72rem;
+      }
+      table.scenario td:first-child { grid-column: 1 / -1; font-weight: 650; }
+      table.scenario td:first-child::before { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <p class="brand">SpeakEase</p>
+      <p class="tag">Read-only admin</p>
+    </div>
+    {% block actions %}{% endblock %}
+  </header>
+  <main>
+    {% block content %}{% endblock %}
+    <footer>SpeakEase {{ version }}</footer>
+  </main>
+</body>
+</html>
