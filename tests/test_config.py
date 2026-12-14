@@ -130,6 +130,12 @@ def test_cost_caps_are_bounded() -> None:
     settings = _settings(daily_request_cap=25, max_concurrent_calls=1)
     assert settings.daily_request_cap == 25
     assert settings.max_concurrent_calls == 1
+    assert settings.trusted_proxy_hops == 0
+    assert settings.data_retention_days == 0
+    with pytest.raises(ValidationError):
+        _settings(trusted_proxy_hops=-1)
+    with pytest.raises(ValidationError):
+        _settings(data_retention_days=-1)
 
 
 def test_blank_secret_is_absent() -> None:

@@ -14,7 +14,7 @@ from starlette.templating import Jinja2Templates
 
 from app import __version__, clock
 from app.admin.dashboard import filter_input_from_strings, load_dashboard
-from app.admin.limiter import login_limiter
+from app.admin.limiter import login_limiter, rate_limit_key
 from app.admin.passwords import verify_password
 from app.admin.redact import known_secrets, scrub_html
 from app.admin.session import (
@@ -226,9 +226,13 @@ async def _form(request: Request) -> dict[str, str]:
 
 
 def _client_address(request: Request) -> str:
-    if request.client is None or not request.client.host:
-        return "unknown"
-    return request.client.host[:128]
+    settings: Settings = request.app.state.settings
+    socket_host = None if request.client is None else request.client.host
+    return rate_limit_key(
+        socket_host=socket_host,
+        forwarded_for=request.headers.get("x-forwarded-for"),
+        trusted_hops=settings.trusted_proxy_hops,
+    )
 
 
 def _render(name: str, context: dict[str, object], settings: Settings, *, status_code: int = 200) -> HTMLResponse:

@@ -23,7 +23,12 @@ from app.main import app
 from app.models import BackgroundJob, CallTransaction, ServiceRequest
 from app.seed import seed_test_targets
 from app.voice.intake import is_explicit_approval
-from app.voice.security import issue_call_token, verify_call_token
+from app.voice.security import (
+    OUTBOUND_TOKEN_PURPOSE,
+    issue_call_token,
+    reset_consumed_call_tokens,
+    verify_call_token,
+)
 from app.voice.service import authorize_inbound
 from app.voice.twiml import INBOUND_PATH
 from tests.voice_fakes import ScriptedModel
@@ -118,23 +123,46 @@ def voice():
     Base.metadata.drop_all(app.state.engine)
     Base.metadata.create_all(app.state.engine)
     settings = app.state.settings
+    saved = {
+        "daily": settings.daily_request_cap,
+        "concurrent": settings.max_concurrent_calls,
+        "duration": settings.max_call_duration_seconds,
+        "silence": settings.inbound_silence_seconds,
+        "prompts": settings.inbound_silence_prompts,
+        "base": settings.public_base_url,
+        "kill": settings.emergency_outbound_kill_switch,
+        "worker": settings.outbound_worker_enabled,
+    }
     settings.daily_request_cap = 25
     settings.max_concurrent_calls = 1
     settings.max_call_duration_seconds = 180
     settings.inbound_silence_seconds = 15
     settings.inbound_silence_prompts = 1
     settings.public_base_url = "https://speakease.example.com"
+    # Approval tests need the switch off. The worker stays off so a real dial is not placed.
+    settings.emergency_outbound_kill_switch = False
+    settings.outbound_worker_enabled = False
     with app.state.session_factory() as db:
         seed_test_targets(db, settings)
         db.commit()
     model = ScriptedModel()
     app.state.intake_model = model
     app.state.inbound_sessions.clear()
-    with TestClient(app) as client:
-        yield client, model
-    app.state.intake_model = None
-    app.state.inbound_sessions.clear()
-    Base.metadata.drop_all(app.state.engine)
+    try:
+        with TestClient(app) as client:
+            yield client, model
+    finally:
+        app.state.intake_model = None
+        app.state.inbound_sessions.clear()
+        settings.daily_request_cap = saved["daily"]
+        settings.max_concurrent_calls = saved["concurrent"]
+        settings.max_call_duration_seconds = saved["duration"]
+        settings.inbound_silence_seconds = saved["silence"]
+        settings.inbound_silence_prompts = saved["prompts"]
+        settings.public_base_url = saved["base"]
+        settings.emergency_outbound_kill_switch = saved["kill"]
+        settings.outbound_worker_enabled = saved["worker"]
+        Base.metadata.drop_all(app.state.engine)
 
 
 def _request_for(call_sid: str) -> ServiceRequest:
@@ -696,3 +724,84 @@ def test_interrupt_drops_the_in_flight_reply(voice) -> None:
         assert "should-not-speak" not in heard
         assert "food order" in heard.lower()
     assert gate.calls >= 2
+
+
+def test_replayed_and_wrong_leg_tokens_are_rejected(voice) -> None:
+    client, model = voice
+    model.scripts.append(_model_reply(None, {}))
+    call_sid = _sid(71)
+    opened = _post(client, _form(call_sid))
+    token = _token(opened.text)
+    wrong_leg = issue_call_token(call_sid, AUTH, ttl_seconds=120, purpose=OUTBOUND_TOKEN_PURPOSE)
+    with client.websocket_connect("/twilio/conversation-relay") as ws:
+        _setup(ws, call_sid, wrong_leg)
+        with pytest.raises(WebSocketDisconnect) as caught:
+            ws.receive_json()
+        assert caught.value.code == 1008
+    with client.websocket_connect("/twilio/conversation-relay") as ws:
+        _setup(ws, call_sid, token)
+        _prompt(ws, "Hello")
+        assert _collect(ws)
+    reset_consumed_call_tokens()
+    with client.websocket_connect("/twilio/conversation-relay") as ws:
+        _setup(ws, call_sid, token)
+        with pytest.raises(WebSocketDisconnect) as caught:
+            ws.receive_json()
+        assert caught.value.code == 1008
+    request = _request_for(call_sid)
+    assert request.request_status == RequestStatus.INCOMPLETE
+    assert _jobs(request.request_id) == []
+
+
+def test_kill_switch_blocks_new_authorization(voice) -> None:
+    client, model = voice
+    app.state.settings.emergency_outbound_kill_switch = True
+    model.scripts.append(
+        _model_reply(
+            "FOOD_ORDER",
+            {
+                "menu_item_id": "pepperoni",
+                "size": "LARGE",
+                "quantity": 1,
+                "customer_name": "Ada Lovelace",
+                "authorized_budget": "30.00",
+            },
+        )
+    )
+    call_sid = _sid(72)
+    opened = _post(client, _form(call_sid))
+    with client.websocket_connect("/twilio/conversation-relay") as ws:
+        _setup(ws, call_sid, _token(opened.text))
+        _prompt(ws, "One large pepperoni for Ada Lovelace, budget 30.")
+        assert "approve" in _speech(_collect(ws)).lower()
+        _prompt(ws, "Yes, I approve.")
+        heard = _speech(_collect(ws))
+        assert "paused" in heard.lower()
+    request = _request_for(call_sid)
+    assert request.request_status == RequestStatus.INCOMPLETE
+    assert request.target_id is None
+    assert request.request_status != RequestStatus.AUTHORIZED
+    assert _jobs(request.request_id) == []
+
+
+def test_claude_timeout_asks_the_caller_to_repeat(voice) -> None:
+    client, _model = voice
+    import httpx
+    from anthropic import APITimeoutError
+
+    class _Timeout:
+        async def stream_text(self, *, system: str, messages: list[dict[str, str]]):
+            raise APITimeoutError(httpx.Request("POST", "https://api.anthropic.com/v1/messages"))
+            yield ""
+
+    app.state.intake_model = _Timeout()
+    call_sid = _sid(73)
+    opened = _post(client, _form(call_sid))
+    with client.websocket_connect("/twilio/conversation-relay") as ws:
+        _setup(ws, call_sid, _token(opened.text))
+        _prompt(ws, "I want a pizza")
+        heard = _speech(_collect(ws))
+        assert "didn't catch" in heard.lower() or "did not catch" in heard.lower()
+    request = _request_for(call_sid)
+    assert request.request_status == RequestStatus.INCOMPLETE
+    assert _jobs(request.request_id) == []

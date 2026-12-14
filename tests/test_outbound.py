@@ -9,6 +9,7 @@ import threading
 import time
 from dataclasses import dataclass
 from decimal import Decimal
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from fastapi.testclient import TestClient
@@ -320,10 +321,23 @@ def _dial(dialer: FakeDialer):
     placed = dialer.calls[0]
     assert placed["to"] == PHONE
     assert placed["from_number"] == TWILIO_FROM
-    assert placed["twiml_url"] == f"https://speakease.example.com{OUTBOUND_TWIML_PATH}"
-    assert placed["status_callback_url"] == f"https://speakease.example.com{OUTBOUND_STATUS_PATH}"
+    assert placed["time_limit_seconds"] == app.state.settings.max_call_duration_seconds
+    _assert_attempt_pair(str(placed["twiml_url"]), str(placed["status_callback_url"]), OUTBOUND_TWIML_PATH, OUTBOUND_STATUS_PATH)
     assert CUSTOMER not in {placed["to"], placed["from_number"]}
     return str(placed["to"])
+
+
+def _assert_attempt_pair(twiml_url: str, status_url: str, twiml_path: str, status_path: str) -> str:
+    twiml = urlsplit(twiml_url)
+    status = urlsplit(status_url)
+    assert twiml.scheme == "https"
+    assert twiml.netloc == "speakease.example.com"
+    assert twiml.path == twiml_path
+    assert status.path == status_path
+    token = parse_qs(twiml.query)["attempt"][0]
+    assert parse_qs(status.query)["attempt"] == [token]
+    assert len(token) == 32
+    return token
 
 
 def _answered_form(call_sid: str, **extra: str) -> dict[str, str]:
@@ -973,3 +987,122 @@ def test_callback_jobs_are_not_claimed_by_the_outbound_worker(outbound) -> None:
     assert process_next_outbound(app.state.settings, app.state.session_factory, dialer) == "idle"
     assert dialer.calls == []
     assert _jobs(request_id)[0].job_status == JobStatus.PENDING
+
+
+class _Crash(BaseException):
+    """Stands in for a process death after Twilio may already have accepted the call."""
+
+
+class _CrashDialer:
+    def __init__(self) -> None:
+        self.calls: list[dict[str, object]] = []
+
+    def place_call(self, **kwargs: object) -> str:
+        self.calls.append(dict(kwargs))
+        raise _Crash()
+
+
+def test_twilio_rejection_removes_the_placeholder_and_does_not_redial(outbound) -> None:
+    _client, dialer, _model = outbound
+    request_id, _payload = _store_request(CONFIRMED_CASES[0])
+    dialer.error = RuntimeError("twilio rejected the call")
+    assert process_next_outbound(app.state.settings, app.state.session_factory, dialer) == "dial_failed"
+    request = _load_request(request_id)
+    assert request.request_status == RequestStatus.COMPLETED
+    assert request.outcome == Outcome.UNSUCCESSFUL
+    assert request.failure_reason == "The outbound call could not be placed."
+    assert _calls(request_id) == []
+    assert process_next_outbound(app.state.settings, app.state.session_factory, dialer) == "idle"
+    assert dialer.calls == []
+    _assert_completed_outbound_enqueued_one_callback(request_id)
+
+
+def test_crash_before_call_sid_is_stored_reconciles_from_the_attempt(outbound) -> None:
+    client, _dialer, _model = outbound
+    request_id, _payload = _store_request(CONFIRMED_CASES[0])
+    crashed = _CrashDialer()
+    with pytest.raises(_Crash):
+        process_next_outbound(app.state.settings, app.state.session_factory, crashed)
+    assert _load_request(request_id).request_status == RequestStatus.CALLING_TARGET
+    pending = _calls(request_id)
+    assert len(pending) == 1
+    assert str(pending[0].twilio_call_sid).startswith("PD")
+    assert process_next_outbound(app.state.settings, app.state.session_factory, crashed) == "idle"
+    assert len(crashed.calls) == 1
+
+    call_sid = "CA" + "ab" * 16
+    form = {"CallSid": call_sid, "CallStatus": "no-answer", "From": TWILIO_FROM, "To": PHONE}
+    status_url = str(crashed.calls[0]["status_callback_url"])
+    query = urlsplit(status_url).query
+    rejected = client.post(
+        f"{OUTBOUND_STATUS_PATH}?{query}",
+        data=form,
+        headers={
+            "X-Twilio-Signature": _sign(form, f"https://speakease.example.com{OUTBOUND_STATUS_PATH}"),
+            "X-Forwarded-Proto": "https",
+        },
+    )
+    assert rejected.status_code == 403
+    assert str(_calls(request_id)[0].twilio_call_sid).startswith("PD")
+
+    accepted = client.post(
+        f"{OUTBOUND_STATUS_PATH}?{query}",
+        data=form,
+        headers={"X-Twilio-Signature": _sign(form, status_url), "X-Forwarded-Proto": "https"},
+    )
+    assert accepted.status_code == 200
+    request = _load_request(request_id)
+    assert request.outcome == Outcome.UNSUCCESSFUL
+    assert "did not answer" in (request.failure_reason or "")
+    assert _calls(request_id)[0].twilio_call_sid == call_sid
+    assert len(crashed.calls) == 1
+
+
+def test_restart_with_a_pending_attempt_does_not_redial(outbound) -> None:
+    client, _dialer, _model = outbound
+    request_id, _payload = _store_request(CONFIRMED_CASES[0])
+    crashed = _CrashDialer()
+    with pytest.raises(_Crash):
+        process_next_outbound(app.state.settings, app.state.session_factory, crashed)
+    assert recover_interrupted_outbound(app.state.session_factory) == 1
+    request = _load_request(request_id)
+    assert request.outcome == Outcome.UNCERTAIN
+    assert request.failure_reason == "The outbound attempt was interrupted before a call id was stored."
+    assert process_next_outbound(app.state.settings, app.state.session_factory, crashed) == "idle"
+    assert len(crashed.calls) == 1
+
+    call_sid = "CA" + "ef" * 16
+    form = {"CallSid": call_sid, "CallStatus": "completed", "From": TWILIO_FROM, "To": PHONE}
+    status_url = str(crashed.calls[0]["status_callback_url"])
+    accepted = client.post(
+        f"{OUTBOUND_STATUS_PATH}?{urlsplit(status_url).query}",
+        data=form,
+        headers={"X-Twilio-Signature": _sign(form, status_url), "X-Forwarded-Proto": "https"},
+    )
+    assert accepted.status_code == 200
+    assert _load_request(request_id).outcome == Outcome.UNCERTAIN
+    assert _calls(request_id)[0].twilio_call_sid == call_sid
+
+
+def test_restart_lookup_attaches_the_accepted_call_sid(outbound) -> None:
+    client, _dialer, _model = outbound
+    request_id, _payload = _store_request(CONFIRMED_CASES[0])
+    crashed = _CrashDialer()
+    with pytest.raises(_Crash):
+        process_next_outbound(app.state.settings, app.state.session_factory, crashed)
+    token = parse_qs(urlsplit(str(crashed.calls[0]["twiml_url"])).query)["attempt"][0]
+    call_sid = "CA" + "cd" * 16
+
+    def lookup(attempt: str, to: str, from_number: str) -> str:
+        assert attempt == token
+        assert to == PHONE
+        assert from_number == TWILIO_FROM
+        return call_sid
+
+    assert recover_interrupted_outbound(app.state.session_factory, app.state.settings, lookup) == 0
+    assert _calls(request_id)[0].twilio_call_sid == call_sid
+    assert _load_request(request_id).request_status == RequestStatus.CALLING_TARGET
+    form = {"CallSid": call_sid, "CallStatus": "no-answer", "From": TWILIO_FROM, "To": PHONE}
+    assert _post_status(client, form).status_code == 200
+    assert _load_request(request_id).outcome == Outcome.UNSUCCESSFUL
+    assert len(crashed.calls) == 1

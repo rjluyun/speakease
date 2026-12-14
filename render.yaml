@@ -87,3 +87,7 @@ services:
         value: "5"
       - key: ADMIN_LOGIN_WINDOW_SECONDS
         value: "900"
+      - key: TRUSTED_PROXY_HOPS
+        value: "1"
+      - key: DATA_RETENTION_DAYS
+        value: "0"

@@ -29,12 +29,18 @@ from app.voice.outbound_service import (
     mark_relay_started,
     note_possible_acceptance,
 )
+from app.voice.service import claim_relay_nonce
 from app.voice.outbound_turn import (
     decide_outbound_turn,
     opening_speech,
     outbound_system_prompt,
 )
-from app.voice.security import OUTBOUND_TOKEN_PURPOSE, query_has_call_token, verify_call_token
+from app.voice.security import (
+    OUTBOUND_TOKEN_PURPOSE,
+    call_token_nonce,
+    query_has_call_token,
+    verify_call_token,
+)
 from app.scenarios import registry
 
 logger = logging.getLogger("speakease.outbound")
@@ -100,8 +106,16 @@ class OutboundRelay:
         call_sid = message.get("callSid")
         token = _token_from_setup(message)
         if not isinstance(call_sid, str) or secret is None or not verify_call_token(
-            token, call_sid, secret, purpose=OUTBOUND_TOKEN_PURPOSE
+            token, call_sid, secret, purpose=OUTBOUND_TOKEN_PURPOSE, consume=True
         ):
+            logger.warning("rejected outbound relay setup")
+            await self._close(1008)
+            return
+        nonce = call_token_nonce(token)
+        claimed = nonce is not None and await asyncio.to_thread(
+            claim_relay_nonce, self.factory, call_sid, nonce
+        )
+        if not claimed:
             logger.warning("rejected outbound relay setup")
             await self._close(1008)
             return

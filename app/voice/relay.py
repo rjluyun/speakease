@@ -40,10 +40,11 @@ from app.voice.intake import (
     scalar_fields,
 )
 from app.voice.llm import LLM_ERRORS, IntakeModel, ModelTurnParser, system_prompt
-from app.voice.security import query_has_call_token, verify_call_token
+from app.voice.security import call_token_nonce, query_has_call_token, verify_call_token
 from app.scenarios.guards import find_payment_violations, find_phi_violations
 from app.voice.service import (
     authorize_inbound,
+    claim_relay_nonce,
     elapsed_seconds,
     finish_call,
     load_call,
@@ -113,7 +114,15 @@ class Relay:
             return
         call_sid = message.get("callSid")
         token = _token_from_setup(message)
-        if secret is None or not verify_call_token(token, call_sid, secret):
+        if secret is None or not verify_call_token(token, call_sid, secret, consume=True):
+            logger.warning("rejected conversation relay setup")
+            await self._close(1008)
+            return
+        nonce = call_token_nonce(token)
+        claimed = nonce is not None and await asyncio.to_thread(
+            claim_relay_nonce, self.factory, call_sid, nonce
+        )
+        if not claimed:
             logger.warning("rejected conversation relay setup")
             await self._close(1008)
             return
@@ -299,6 +308,7 @@ class Relay:
             scenario=session.scenario,
             payload_input=session.payload_input,
             budget=session.budget,
+            blocked=self.settings.emergency_outbound_kill_switch,
         )
         if session.generation != generation or session.closed:
             if ok:

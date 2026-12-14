@@ -68,7 +68,7 @@ python -m app.seed
 uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1
 ```
 
-`GET /health` returns `{"status":"ok","version":"0.5.0"}`.
+`GET /health` returns `{"status":"ok","version":"0.6.0"}`.
 
 `python -m app.seed` upserts one active fictional test target per scenario. Run it before a live call. A later run with a different phone deactivates the previous number for that scenario. `render.yaml` runs the seed on boot after migrations.
 
@@ -78,7 +78,7 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1
 
 `GET /admin/login` renders the form. `POST /admin/login` and `POST /admin/logout` require the CSRF token from that form. The session cookie is signed, `HttpOnly`, and `SameSite=Lax`, with `Path=/admin`. It is `Secure` when `PUBLIC_BASE_URL` is `https` or `APP_ENV=production`. `ADMIN_SESSION_TTL_SECONDS` is the lifetime (default 28800).
 
-The password is checked against `ADMIN_PASSWORD_HASH` (PBKDF2-HMAC-SHA256). `ADMIN_SESSION_SECRET` signs the cookie. If either is unset or blank, login is denied. Failed attempts are counted per connecting address, not `X-Forwarded-For`. The failure that reaches `ADMIN_LOGIN_MAX_FAILURES` (default 5) inside `ADMIN_LOGIN_WINDOW_SECONDS` (default 900), and every later attempt in that window, returns HTTP 429.
+The password is checked against `ADMIN_PASSWORD_HASH` (PBKDF2-HMAC-SHA256). `ADMIN_SESSION_SECRET` signs the cookie. If either is unset or blank, login is denied. Failed attempts are counted per client address. `TRUSTED_PROXY_HOPS` defaults to 0, which ignores `X-Forwarded-For` and uses the socket address. Set it to the number of proxies you trust (Render's blueprint uses 1). The limiter then takes that many hops from the right of `X-Forwarded-For`. A short or unparsable header falls back to the socket address, so a spoofed left-hand entry does not open a new window. The failure that reaches `ADMIN_LOGIN_MAX_FAILURES` (default 5) inside `ADMIN_LOGIN_WINDOW_SECONDS` (default 900), and every later attempt in that window, returns HTTP 429.
 
 Phone numbers on the page use the same masking helper as the logs. Transcripts, call SIDs, tokens, and the password hash are not rendered.
 
@@ -95,7 +95,7 @@ Filters are query parameters on `GET /admin`: `from_date`, `to_date`, `request_i
 2. The app rebuilds the public URL from `PUBLIC_BASE_URL` and checks `X-Twilio-Signature`. Behind Render, the app sees `http://` while Twilio signs `https://`. If `X-Forwarded-Proto` is `https` and `Host` matches `PUBLIC_BASE_URL`, the scheme is upgraded. A forwarded host that names a different site is ignored, and https is never downgraded.
 3. A duplicate `CallSid` returns the same ConversationRelay TwiML and does not create a second request or call row.
 4. The TwiML is `<Connect><ConversationRelay url="wss://.../twilio/conversation-relay">` plus `<Parameter name="callToken" value="..."/>`. The token is an HMAC bound to that CallSid, expires after `WS_TOKEN_TTL_SECONDS` (default 120), and is not put on the WebSocket URL.
-5. The socket accepts a ConversationRelay `setup` message, reads `customParameters.callToken` (or a top-level `callToken` if Twilio flattens parameters), and closes with 1008 if the token is missing, expired, or for a different CallSid. A token in the query string closes the socket and is not logged.
+5. The socket accepts a ConversationRelay `setup` message, reads `customParameters.callToken` (or a top-level `callToken` if Twilio flattens parameters), and closes with 1008 if the token is missing, expired, replayed, for a different CallSid, or for the other leg. The first successful setup stores the nonce on the call row, so a restart does not make that token usable again. A token in the query string closes the socket and is not logged. Inbound duration is enforced in the socket from `MAX_CALL_DURATION_SECONDS`. Outbound and callback legs also pass that value as Twilio `time_limit`.
 6. The welcome greeting discloses that this is an AI research prototype and a simulated test call. Haiku (`ANTHROPIC_MODEL`, default `claude-haiku-4-5`) extracts a scenario and fields. The server validates every field with the scenario registry. The caller must say an explicit yes after the summary before the request becomes `AUTHORIZED`.
 7. Speech is streamed to ConversationRelay as `text` tokens. Haiku is called with `messages.stream` and a small `max_tokens` so the HTTP side does not buffer the whole reply. The spoken summary and refusals are chosen by the server from the validated payload.
 8. Silence, max duration, and a hang-up before approval mark the request `INCOMPLETE` and enqueue nothing. The daily request cap and `MAX_CONCURRENT_CALLS` reject new calls with `<Say>` and `<Hangup>`.
@@ -121,7 +121,7 @@ Run this before building outbound dialing. These checks were not executed in CI.
 2. **Webhook URL.** Place a call to the Twilio number. The Voice webhook should be `POST https://<PUBLIC_BASE_URL>/twilio/voice/inbound`.
 3. **Proxy and TLS.** Render terminates TLS, so the app's own request URL is `http://`. A correct `PUBLIC_BASE_URL` makes `X-Twilio-Signature` succeed. If the log says `invalid twilio signature`, the webhook URL in the Twilio console and `PUBLIC_BASE_URL` differ by scheme, host, path, or a query string. Do not point signature checks at the internal host.
 4. **ConversationRelay audio.** You should hear the disclosure (AI research prototype, simulated test, no real orders or medical details) and then be able to ask for one of the five scenarios. A short reply should follow without a long silent gap. The WebSocket URL in the TwiML is `wss://<host>/twilio/conversation-relay` with no query string.
-5. **Approval.** Give a bounded request, wait for the summary, and say yes. The `requests` row becomes `AUTHORIZED`, `request_payload` is the validated JSON, `target_id` points at the seeded test target, and `background_jobs` has one `PENDING` `TARGET_OUTBOUND` row. If the kill switch is off, the worker then dials that target. If it is on, the job stays `PENDING`.
+5. **Approval.** Give a bounded request, wait for the summary, and say yes. With `EMERGENCY_OUTBOUND_KILL_SWITCH` off, the `requests` row becomes `AUTHORIZED`, `request_payload` is the validated JSON, `target_id` points at the seeded test target, and `background_jobs` has one `PENDING` `TARGET_OUTBOUND` row. The worker then dials that target. If the switch is on, the caller hears that the line is paused, the request stays `IN_PROGRESS`, and no job is enqueued. A request that was already authorized before the switch was turned on keeps its pending job, and the worker does not dial it until the switch is off.
 6. **Hang up early.** On another call, hang up before saying yes. That row becomes `INCOMPLETE`, `callback_status` is `SKIPPED`, and there is no job.
 7. **Logs.** Phone numbers in the JSON logs are masked. The raw `callToken` does not appear in the logs.
 
@@ -131,11 +131,11 @@ Free web services sleep after about 15 minutes, and Twilio's webhook times out b
 
 The FastAPI lifespan starts one asyncio worker when `OUTBOUND_WORKER_ENABLED` is true (the default). Each poll, at `OUTBOUND_POLL_SECONDS`:
 
-1. If `EMERGENCY_OUTBOUND_KILL_SWITCH` is true, or `TWILIO_PHONE_NUMBER` is unset, the worker does not claim a job.
+1. If `EMERGENCY_OUTBOUND_KILL_SWITCH` is true, or `TWILIO_PHONE_NUMBER` is unset, the worker does not claim a job. The same switch also refuses a new inbound authorization.
 2. It skips the claim while an open call would exceed `MAX_CONCURRENT_CALLS`, or today's outbound calls would exceed `DAILY_REQUEST_CAP`.
 3. It claims the oldest due `TARGET_OUTBOUND` job (`FOR UPDATE SKIP LOCKED` on Postgres, one atomic update on SQLite), then the oldest due `CUSTOMER_CALLBACK` job. A callback job is not claimed by the target query.
 4. The request's `target_id` must be a row in `targets` with `is_test_target` and `is_active`, and `target_type` must match `scenario_type`. Anything else completes the request as `UNSUCCESSFUL` and does not dial.
-5. Twilio Calls creates one call to that row's phone number only. The TwiML URL is `{PUBLIC_BASE_URL}/twilio/voice/outbound`. The status callback is `{PUBLIC_BASE_URL}/twilio/voice/outbound/status`. The request moves `AUTHORIZED` → `CALLING_TARGET`, and `call_transactions` records `TARGET_OUTBOUND`. Logs mask the number.
+5. Before Twilio is called, the worker commits a `call_transactions` row with a placeholder sid (`PD` plus a random token) and moves the request to `CALLING_TARGET`. The TwiML URL is `{PUBLIC_BASE_URL}/twilio/voice/outbound?attempt=<token>`. The status callback is `{PUBLIC_BASE_URL}/twilio/voice/outbound/status?attempt=<token>`. `time_limit` is `MAX_CALL_DURATION_SECONDS`. Logs mask the number. After Twilio returns a CallSid, the placeholder is replaced. A client error that means the call was not accepted deletes the placeholder and completes the request as `UNSUCCESSFUL` without dialing again.
 
 When the target answers, the TwiML webhook checks `X-Twilio-Signature` the same way the inbound webhook does. `AnsweredBy` starting with `machine` (or `fax`) hangs up and records `UNSUCCESSFUL`. A human answer returns ConversationRelay pointed at `wss://<host>/twilio/conversation-relay/outbound` with `<Parameter name="callToken">`. That token is bound to the outbound CallSid and is not valid on the inbound socket.
 
@@ -145,7 +145,7 @@ The opening line discloses an automated AI and a simulated test, then states the
 - `UNSUCCESSFUL` when the target rejects, is unavailable, or the offer breaks a bound (budget, window, substitution, fee, PHI, account change). Busy, no-answer, failed, and canceled status callbacks are `UNSUCCESSFUL` too.
 - `UNCERTAIN` when acceptance cannot be verified, including an unclear end after one clarification and a disconnect after a possible yes. The worker does not enqueue another dial.
 
-A repeated status callback does not change the outcome. It does ensure the single `CUSTOMER_CALLBACK` job exists. A target job left `IN_PROGRESS` with no CallSid after a restart is closed as `UNCERTAIN` instead of being dialed again. That uncertain outcome still gets one callback job, and the callback says the result could not be verified.
+A repeated status callback does not change the outcome. It does ensure the single `CUSTOMER_CALLBACK` job exists. A target job left `IN_PROGRESS` with no call row after a restart is closed as `UNCERTAIN` instead of being dialed again. A placeholder sid is reconciled when a signed status or TwiML webhook includes the same `attempt` token, or when startup recovery can list recent Twilio calls and find that token on the call URL. If neither finds a CallSid, the attempt is closed as `UNCERTAIN` and is not dialed again. A later webhook can still attach the CallSid without changing that outcome. The uncertain outcome still gets one callback job, and the callback says the result could not be verified.
 
 ## Customer callback
 
@@ -153,14 +153,16 @@ After the outcome commit, the same worker claims `CUSTOMER_CALLBACK` jobs. On ea
 
 1. `EMERGENCY_OUTBOUND_KILL_SWITCH`, a missing `TWILIO_PHONE_NUMBER`, `MAX_CONCURRENT_CALLS`, and `DAILY_REQUEST_CAP` are checked before the job is claimed. The daily cap counts callback call rows created today. The concurrency cap counts every open call.
 2. The dialed number is `requests.customer_phone` and nothing else. A missing, non-E.164, or withheld caller id (`anonymous`, `restricted`, `unknown`, `unavailable`, or the legacy keypad spellings such as `+266696687`) sets `callback_status` to `SKIPPED`, completes the job, and does not call Twilio. Logs show the masked number.
-3. Twilio Calls is created with `machine_detection` from `CALLBACK_MACHINE_DETECTION` (`DetectMessageEnd` by default, or `Enable`) and `record` false. The TwiML URL is `{PUBLIC_BASE_URL}/twilio/voice/callback`. The status callback is `{PUBLIC_BASE_URL}/twilio/voice/callback/status`.
+3. The worker commits a placeholder callback row before dialing. Twilio Calls is created with `machine_detection` from `CALLBACK_MACHINE_DETECTION` (`DetectMessageEnd` by default, or `Enable`), `record` false, and `time_limit` of `MAX_CALL_DURATION_SECONDS`. The TwiML URL is `{PUBLIC_BASE_URL}/twilio/voice/callback?attempt=<token>`. The status callback is `{PUBLIC_BASE_URL}/twilio/voice/callback/status?attempt=<token>`. A rejected dial deletes the placeholder and follows the retry schedule. A crash after accept is reconciled the same way as the target leg.
 4. Both webhooks check `X-Twilio-Signature` with the same `PUBLIC_BASE_URL` / `X-Forwarded-Proto` reconstruction as the other voice webhooks.
 5. The spoken text comes from the scenario registry's callback summary and the stored outcome only. `CONFIRMED` includes the verified total and ETA, answer or reference number, slot, or stock, price, and hold. `UNSUCCESSFUL` includes the stored reason and, when `outcome_details` has `alternative`, says that alternative was not booked. `UNCERTAIN` says the outcome could not be verified. The TwiML is `<Pause>`, `<Say>`, `<Pause>`, `<Say>`. There is no ConversationRelay session and no model call on this leg.
 6. `DetectMessageEnd` waits for the voicemail beep before Twilio requests that TwiML, so the script is left on the machine. `AnsweredBy` of `fax` hangs up and counts as a failed attempt. A human, `unknown`, or `machine_end_*` result plays the script.
 7. Busy, no-answer, failed, and canceled callbacks schedule another attempt until `CALLBACK_MAX_ATTEMPTS`. The wait is `CALLBACK_BACKOFF_SECONDS * 2^(attempt-1)`. The job returns to `PENDING` with that `scheduled_at`, and `callback_status` is `FAILED` until the next attempt moves it back to `IN_PROGRESS`. After the last attempt, `callback_status` stays `FAILED` and the job is `FAILED`. A duplicate status callback does not schedule a second retry.
 8. A completed call whose TwiML was the spoken script sets `callback_status` to `SENT`. The request outcome is not edited.
 
-On startup the FastAPI lifespan runs recovery before the worker loop. The worker runs it again. Recovery does not dial. A callback job left `IN_PROGRESS` with no CallSid is marked `FAILED` and is not dialed again, because Twilio may already have accepted the call. A stored CallSid that is still open is left for the status webhook. A finished request that has no callback job yet gets the one idempotent job.
+On startup the FastAPI lifespan runs recovery before the worker loop. The worker runs it again. Recovery does not dial. A callback job left `IN_PROGRESS` with no call row is marked `FAILED` and is not dialed again. A placeholder row is attached to the real CallSid when the `attempt` token matches a webhook or a Twilio call listing. If it does not match, the job is marked `FAILED` and is not dialed again, because Twilio may already have accepted the call. A stored CallSid that is still open is left for the status webhook. A finished request that has no callback job yet gets the one idempotent job.
+
+When `DATA_RETENTION_DAYS` is greater than 0, startup and the worker delete `COMPLETED` and `INCOMPLETE` requests older than that many days, including their call rows and jobs. `0` keeps every row. In-flight requests and allowlisted targets are not deleted. Running the sweep again deletes nothing new.
 
 ## Manual live-test checklist
 
@@ -238,7 +240,7 @@ Free web services sleep after about 15 minutes idle, and free Postgres expires a
 | --- | --- | --- |
 | `PUBLIC_BASE_URL` | yes | Public http(s) origin, no path. Used to verify Twilio signatures. |
 | `DATABASE_URL` | yes | PostgreSQL or SQLite URL |
-| `EMERGENCY_OUTBOUND_KILL_SWITCH` | yes | `true` stops the worker from dialing. Pending jobs stay pending. |
+| `EMERGENCY_OUTBOUND_KILL_SWITCH` | yes | `true` refuses new authorizations and stops the worker from dialing targets or callbacks. Jobs that were already pending stay pending. |
 | `TEST_TARGET_PHONE` | yes | Default E.164 allowlist number |
 | `TEST_TARGET_PHONE_<SCENARIO>` | no | Per-scenario override |
 | `APP_ENV` | no | `local`, `test`, or `production` |
@@ -268,11 +270,13 @@ Free web services sleep after about 15 minutes idle, and free Postgres expires a
 | `ADMIN_SESSION_TTL_SECONDS` | no | Default 28800. Admin session lifetime. |
 | `ADMIN_LOGIN_MAX_FAILURES` | no | Default 5. Failed logins per address that trip HTTP 429. |
 | `ADMIN_LOGIN_WINDOW_SECONDS` | no | Default 900. Window for that failure count. |
+| `TRUSTED_PROXY_HOPS` | no | Default 0. When 0, login limits use the socket address. Set to 1 behind Render so the rightmost `X-Forwarded-For` hop is the client. |
+| `DATA_RETENTION_DAYS` | no | Default 0 (keep all rows). A positive value deletes terminal requests older than this many days. |
 
 ## Not verified against a live call
 
 - Callback Calls parameters (`machine_detection` of `DetectMessageEnd` or `Enable`, `record=False`, `timeout`, `time_limit`, and the status callback events) match the Twilio Calls API and the Python SDK `calls.create` signature. Leaving a message after `machine_end_beep` was not exercised on a live voicemail box. International geo permissions can still reject the callback even when the number is valid E.164.
-- A crash after Twilio accepts a callback and before the CallSid is stored is failed closed and not dialed again. That path is covered by a mocked restart test, not by killing a live call.
+- A crash after Twilio accepts a callback or target call is covered by a mocked test that persists an attempt token and reconciles it from the status webhook. Listing calls by that token against a live Twilio account was not run.
 - Outbound Calls parameters used here (`url`, `status_callback`, `status_callback_event` of initiated/ringing/answered/completed, `timeout`, `time_limit`, `machine_detection="Enable"`, `record=False`) match the Twilio Python SDK `calls.create` signature. `AnsweredBy` values such as `machine_start` and `human` were not exercised on a live call. An answering machine on the target leg is hung up on; that path is mocked. The customer callback plays the script for a machine instead of hanging up.
 - ConversationRelay on an outbound call uses the same `<ConversationRelay>` noun and WebSocket messages as the inbound leg. Audio on a real outbound call was not tested.
 - ConversationRelay audio, Google voice `en-US-Chirp3-HD-Aoede`, and Deepgram transcription were taken from Twilio's ConversationRelay TwiML reference and were not placed on a live call. Error 64106 means the voice or language is rejected by the account.
@@ -281,6 +285,17 @@ Free web services sleep after about 15 minutes idle, and free Postgres expires a
 - `claude-haiku-4-5` is the configured model id and appears in current Anthropic streaming examples. This repo did not call the live Messages API.
 - `applicationReconnect` is left off. A dropped socket ends the call (Twilio 64105) instead of replaying events, which would risk a second approval. Twilio also has its own max-duration error 64104; the app enforces `MAX_CALL_DURATION_SECONDS` separately.
 - Text tokens use boolean `interruptible` / `preemptible`, which is what the WebSocket message schema describes. The TwiML attribute uses `any`.
+
+## Open legal and telecom checks
+
+This repository does not claim legal, medical, or telecom compliance. The items below are unverified and have to be confirmed with counsel and with the Twilio account before any call that is not a consented test:
+
+- Call recording consent. Recording is left off. Confirm that stays acceptable for the jurisdictions you call, and that a later change does not start recording without consent.
+- AI disclosure. The spoken greeting says this is an AI research prototype and a simulated test. Confirm the wording is enough where you place calls.
+- Geographic permissions. Twilio can reject a destination even when the number is valid E.164. Confirm the account's geo permissions before a demo.
+- Caller ID. Outbound and callback legs use `TWILIO_PHONE_NUMBER`. Confirm you are allowed to present that number.
+- TCPA-style and similar calling rules. Who may be called, at what time, and whether a prior relationship is required, are not implemented as a legal control. The allowlist and the kill switch are technical limits only.
+- PHI. Appointment booking refuses symptoms, diagnoses, history, insurance, and identity numbers in the tested phrases. That refusal is not a HIPAA program, a business-associate agreement, or a guarantee that every clinical phrase is caught.
 
 ## License
 

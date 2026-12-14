@@ -460,8 +460,11 @@ def _model_fields(scenario: Scenario, extraction: dict | None) -> dict:
     if not isinstance(raw, dict):
         return {}
     allowed = set(scenario.outcome_model.model_fields) - {"reason"}
+    blocked = {"phone", "phone_number", "to", "from", "dial", "outcome", "target_phone", "authorized_budget"}
     fields: dict = {}
     for key, value in raw.items():
+        if not isinstance(key, str) or key.casefold() in blocked:
+            continue
         if key in allowed and (value is None or isinstance(value, (str, int, float, bool))):
             fields[key] = value
     return fields
