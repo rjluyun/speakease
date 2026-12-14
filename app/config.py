@@ -83,6 +83,10 @@ class Settings(BaseSettings):
     admin_session_ttl_seconds: int = Field(default=28_800, ge=60, le=604_800)
     admin_login_max_failures: int = Field(default=5, ge=1, le=50)
     admin_login_window_seconds: int = Field(default=900, ge=30, le=86_400)
+    # 0 ignores X-Forwarded-For. Render's blueprint sets 1 for its edge proxy.
+    trusted_proxy_hops: int = Field(default=0, ge=0, le=8)
+    # 0 keeps every row. A positive value deletes terminal requests older than this.
+    data_retention_days: int = Field(default=0, ge=0, le=3650)
 
     @field_validator(
         "test_target_phone_food_order",

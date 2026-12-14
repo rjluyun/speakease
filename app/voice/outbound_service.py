@@ -17,8 +17,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 
 from sqlalchemy import func, select
-from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.orm import Session, object_session, sessionmaker
 
 from app import clock
 from app.config import Settings
@@ -37,6 +36,16 @@ from app.phone import mask_phone, require_e164
 from app.scenarios import registry
 from app.scenarios.errors import ScenarioValidationError
 from app.state import apply_request_transition
+from app.voice.attempts import (
+    AttemptLookup,
+    attempt_from_pending,
+    attempt_urls,
+    is_pending_sid,
+    lookup_sid,
+    new_attempt_token,
+    pending_sid,
+    remember_attempt_sid,
+)
 from app.voice.dialer import CallDialer
 from app.voice.security import (
     OUTBOUND_TOKEN_PURPOSE,
@@ -125,65 +134,107 @@ def process_next_outbound(settings: Settings, factory: sessionmaker[Session], di
         request_id = request.request_id
         job_id = job.job_id
         to_number = target.phone_number
+        attempt = new_attempt_token()
+        db.add(
+            CallTransaction(
+                request_id=request.request_id,
+                twilio_call_sid=pending_sid(attempt),
+                call_type=CallType.TARGET_OUTBOUND,
+                call_status="dialing",
+                started_at=clock.utcnow(),
+            )
+        )
+        apply_request_transition(request, RequestStatus.CALLING_TARGET)
         db.commit()
 
+    twiml_url, status_url = attempt_urls(
+        settings.public_base_url, OUTBOUND_TWIML_PATH, OUTBOUND_STATUS_PATH, attempt
+    )
     try:
         call_sid = dialer.place_call(
             to=to_number,
             from_number=settings.twilio_phone_number,
-            twiml_url=f"{settings.public_base_url}{OUTBOUND_TWIML_PATH}",
-            status_callback_url=f"{settings.public_base_url}{OUTBOUND_STATUS_PATH}",
+            twiml_url=twiml_url,
+            status_callback_url=status_url,
             timeout_seconds=settings.outbound_ring_timeout_seconds,
             time_limit_seconds=settings.max_call_duration_seconds,
         )
     except Exception:
         logger.exception("outbound dial failed request_id=%s", request_id)
-        with write_lock, factory() as db:
-            request = db.get(ServiceRequest, request_id)
-            job = db.get(BackgroundJob, job_id)
-            if request is not None and job is not None and request.request_status == RequestStatus.AUTHORIZED:
-                _finish_request(db, request, job, outcome=Outcome.UNSUCCESSFUL, reason=_DIAL_FAILED)
-            db.commit()
+        _abandon_failed_outbound(factory, request_id, job_id)
         return "dial_failed"
 
     with write_lock, factory() as db:
-        request = db.get(ServiceRequest, request_id)
-        if request is None or request.request_status != RequestStatus.AUTHORIZED:
-            db.commit()
-            return "dialed"
-        if _outbound_call(db, request.request_id) is not None:
-            db.commit()
-            return "already_dialed"
-        call = CallTransaction(
-            request_id=request.request_id,
-            twilio_call_sid=call_sid,
-            call_type=CallType.TARGET_OUTBOUND,
-            call_status="queued",
-            started_at=clock.utcnow(),
-        )
-        try:
-            with db.begin_nested():
-                db.add(call)
-                db.flush()
-                apply_request_transition(request, RequestStatus.CALLING_TARGET)
-        except IntegrityError:
-            db.commit()
-            return "already_dialed"
+        stored = _store_real_sid(db, request_id, call_sid)
         db.commit()
-    logger.info(
-        "target outbound dialed request_id=%s call_sid=%s to=%s",
-        request_id,
-        call_sid,
-        mask_phone(to_number),
-    )
+    if stored:
+        logger.info(
+            "target outbound dialed request_id=%s call_sid=%s to=%s",
+            request_id,
+            call_sid,
+            mask_phone(to_number),
+        )
     return "dialed"
 
 
-def recover_interrupted_outbound(factory: sessionmaker[Session]) -> int:
+def _abandon_failed_outbound(factory: sessionmaker[Session], request_id: uuid.UUID, job_id: uuid.UUID) -> None:
+    """Drop a placeholder left by a rejected dial and record the failure."""
+    with write_lock, factory() as db:
+        request = db.get(ServiceRequest, request_id)
+        job = db.get(BackgroundJob, job_id)
+        if request is None:
+            db.commit()
+            return
+        pending = _outbound_call(db, request_id)
+        if pending is not None and not is_pending_sid(pending.twilio_call_sid):
+            db.commit()
+            return
+        if pending is not None:
+            db.delete(pending)
+            db.flush()
+        if job is not None and request.request_status in {RequestStatus.AUTHORIZED, RequestStatus.CALLING_TARGET}:
+            _finish_request(db, request, job, outcome=Outcome.UNSUCCESSFUL, reason=_DIAL_FAILED)
+        db.commit()
+
+
+def _store_real_sid(db: Session, request_id: uuid.UUID, call_sid: str) -> bool:
+    pending = _outbound_call(db, request_id)
+    if pending is None or pending.twilio_call_sid == call_sid:
+        return pending is not None
+    if not is_pending_sid(pending.twilio_call_sid):
+        return False
+    pending.twilio_call_sid = call_sid
+    pending.call_status = "queued"
+    pending.updated_at = clock.utcnow()
+    return True
+
+
+def _resolve_pending_outbound(
+    settings: Settings | None,
+    lookup: AttemptLookup | None,
+    request: ServiceRequest,
+    call: CallTransaction,
+) -> str | None:
+    session = object_session(request)
+    target = None
+    if session is not None and request.target_id is not None:
+        target = session.get(Target, request.target_id)
+    phone = target.phone_number if target is not None else ""
+    from_number = settings.twilio_phone_number if settings is not None else None
+    return lookup_sid(lookup, attempt_from_pending(call.twilio_call_sid), phone, from_number)
+
+
+def recover_interrupted_outbound(
+    factory: sessionmaker[Session],
+    settings: Settings | None = None,
+    lookup: AttemptLookup | None = None,
+) -> int:
     """Close target jobs left in progress by a previous process. Does not dial.
 
     A job with no stored CallSid becomes ``UNCERTAIN`` so a restart cannot
-    place a second call for the same request.
+    place a second call for the same request. A placeholder sid is rewritten
+    when ``lookup`` finds the call Twilio already accepted. Otherwise it is
+    closed the same way, and a later status webhook can still attach the sid.
     """
     closed = 0
     with write_lock, factory() as db:
@@ -206,6 +257,14 @@ def recover_interrupted_outbound(factory: sessionmaker[Session]) -> int:
                 continue
             call = _outbound_call(db, request.request_id)
             if request.request_status == RequestStatus.CALLING_TARGET and call is not None:
+                if is_pending_sid(call.twilio_call_sid):
+                    found = _resolve_pending_outbound(settings, lookup, request, call)
+                    if found is not None:
+                        call.twilio_call_sid = found
+                        call.updated_at = clock.utcnow()
+                        continue
+                    _finish_request(db, request, job, outcome=Outcome.UNCERTAIN, reason=_INTERRUPTED, call=call)
+                    closed += 1
                 continue
             if request.request_status == RequestStatus.AUTHORIZED and call is None:
                 _finish_request(db, request, job, outcome=Outcome.UNCERTAIN, reason=_INTERRUPTED)
@@ -246,6 +305,7 @@ def build_outbound_twiml(
     call_sid = form.get("CallSid", "")
     if _CALL_SID.fullmatch(call_sid) is None:
         return WebhookResult(404, "unknown call", "text/plain")
+    remember_attempt_sid(factory, call_sid=call_sid, query=query, call_type=CallType.TARGET_OUTBOUND)
     if _is_machine(form.get("AnsweredBy")):
         finalize_outbound_call(
             factory,
@@ -309,6 +369,7 @@ def build_outbound_status(
     status = _normalize_status(form.get("CallStatus", ""))
     if _CALL_SID.fullmatch(call_sid) is None:
         return WebhookResult(404, "unknown call", "text/plain")
+    remember_attempt_sid(factory, call_sid=call_sid, query=query, call_type=CallType.TARGET_OUTBOUND)
     with write_lock, factory() as db:
         call = db.scalar(select(CallTransaction).where(CallTransaction.twilio_call_sid == call_sid))
         if call is None or call.call_type != CallType.TARGET_OUTBOUND:

@@ -14,7 +14,6 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import func, select
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app import clock
@@ -35,6 +34,16 @@ from app.phone import is_reachable_customer_number, mask_phone, require_e164
 from app.scenarios import registry
 from app.scenarios.errors import UnknownScenarioError
 from app.state import InvalidCallbackTransition, apply_callback_transition
+from app.voice.attempts import (
+    AttemptLookup,
+    attempt_from_pending,
+    attempt_urls,
+    is_pending_sid,
+    lookup_sid,
+    new_attempt_token,
+    pending_sid,
+    remember_attempt_sid,
+)
 from app.voice.dialer import CallDialer
 from app.voice.security import first_header, reconstruct_public_url, twilio_signature_is_valid
 from app.voice.service import WebhookResult
@@ -110,61 +119,93 @@ def process_next_callback(settings: Settings, factory: sessionmaker[Session], di
         request_id = request.request_id
         job_id = job.job_id
         to_number = request.customer_phone
+        attempt = new_attempt_token()
+        db.add(
+            CallTransaction(
+                request_id=request.request_id,
+                twilio_call_sid=pending_sid(attempt),
+                call_type=CallType.CUSTOMER_CALLBACK,
+                call_status="dialing",
+                started_at=clock.utcnow(),
+            )
+        )
         db.commit()
 
+    twiml_url, status_url = attempt_urls(
+        settings.public_base_url, CALLBACK_TWIML_PATH, CALLBACK_STATUS_PATH, attempt
+    )
     try:
         call_sid = dialer.place_call(
             to=to_number,
             from_number=settings.twilio_phone_number,
-            twiml_url=f"{settings.public_base_url}{CALLBACK_TWIML_PATH}",
-            status_callback_url=f"{settings.public_base_url}{CALLBACK_STATUS_PATH}",
+            twiml_url=twiml_url,
+            status_callback_url=status_url,
             timeout_seconds=settings.outbound_ring_timeout_seconds,
             time_limit_seconds=settings.max_call_duration_seconds,
             machine_detection=settings.callback_machine_detection,
         )
     except Exception:
         logger.exception("customer callback dial failed request_id=%s", request_id)
-        with write_lock, factory() as db:
-            request = db.get(ServiceRequest, request_id)
-            job = db.get(BackgroundJob, job_id)
-            if request is not None and job is not None and _open_callback_call(db, request_id) is None:
-                _fail_or_retry(db, request, job, settings, clock.utcnow())
-            db.commit()
+        _abandon_failed_callback(factory, settings, request_id, job_id)
         return "dial_failed"
 
     with write_lock, factory() as db:
-        request = db.get(ServiceRequest, request_id)
-        if request is None:
-            db.commit()
-            return "dialed"
-        if _callback_call_by_sid(db, call_sid) is not None:
-            db.commit()
-            return "dialed"
-        call = CallTransaction(
-            request_id=request.request_id,
-            twilio_call_sid=call_sid,
-            call_type=CallType.CUSTOMER_CALLBACK,
-            call_status="queued",
-            started_at=clock.utcnow(),
-        )
-        try:
-            with db.begin_nested():
-                db.add(call)
-                db.flush()
-        except IntegrityError:
-            db.commit()
-            return "dialed"
+        stored = _store_real_callback_sid(db, request_id, call_sid)
         db.commit()
-    logger.info(
-        "customer callback dialed request_id=%s call_sid=%s to=%s",
-        request_id,
-        call_sid,
-        mask_phone(to_number),
-    )
+    if stored:
+        logger.info(
+            "customer callback dialed request_id=%s call_sid=%s to=%s",
+            request_id,
+            call_sid,
+            mask_phone(to_number),
+        )
     return "dialed"
 
 
-def recover_interrupted_callbacks(factory: sessionmaker[Session], settings: Settings) -> int:
+def _abandon_failed_callback(
+    factory: sessionmaker[Session],
+    settings: Settings,
+    request_id: uuid.UUID,
+    job_id: uuid.UUID,
+) -> None:
+    """Drop a placeholder left by a rejected callback dial, then schedule a retry."""
+    with write_lock, factory() as db:
+        request = db.get(ServiceRequest, request_id)
+        job = db.get(BackgroundJob, job_id)
+        if request is None or job is None:
+            db.commit()
+            return
+        pending = _open_callback_call(db, request_id)
+        if pending is not None and not is_pending_sid(pending.twilio_call_sid):
+            db.commit()
+            return
+        if pending is not None:
+            db.delete(pending)
+            db.flush()
+        if _open_callback_call(db, request_id) is None:
+            _fail_or_retry(db, request, job, settings, clock.utcnow())
+        db.commit()
+
+
+def _store_real_callback_sid(db: Session, request_id: uuid.UUID, call_sid: str) -> bool:
+    pending = _latest_callback_call(db, request_id)
+    if pending is None:
+        return False
+    if pending.twilio_call_sid == call_sid:
+        return True
+    if not is_pending_sid(pending.twilio_call_sid):
+        return False
+    pending.twilio_call_sid = call_sid
+    pending.call_status = "queued"
+    pending.updated_at = clock.utcnow()
+    return True
+
+
+def recover_interrupted_callbacks(
+    factory: sessionmaker[Session],
+    settings: Settings,
+    lookup: AttemptLookup | None = None,
+) -> int:
     """Close callback jobs left in progress by a restart. Does not dial.
 
     A job with no stored CallSid is failed closed. Twilio may already have
@@ -198,6 +239,24 @@ def recover_interrupted_callbacks(factory: sessionmaker[Session], settings: Sett
                 closed += 1
                 continue
             call = _latest_callback_call(db, request.request_id)
+            if call is not None and is_pending_sid(call.twilio_call_sid) and call.ended_at is None:
+                found = lookup_sid(
+                    lookup,
+                    attempt_from_pending(call.twilio_call_sid),
+                    request.customer_phone,
+                    settings.twilio_phone_number,
+                )
+                if found is not None:
+                    call.twilio_call_sid = found
+                    call.updated_at = clock.utcnow()
+                    continue
+                call.ended_at = clock.utcnow()
+                call.call_status = "failed"
+                call.error_message = "interrupted"
+                call.updated_at = clock.utcnow()
+                _fail_closed(request, job)
+                closed += 1
+                continue
             if call is not None and call.ended_at is None:
                 continue
             if call is not None and call.ended_at is not None:
@@ -269,6 +328,7 @@ def build_callback_twiml(
     call_sid = form.get("CallSid", "")
     if _CALL_SID.fullmatch(call_sid) is None:
         return WebhookResult(404, "unknown call", "text/plain")
+    remember_attempt_sid(factory, call_sid=call_sid, query=query, call_type=CallType.CUSTOMER_CALLBACK)
     with write_lock, factory() as db:
         call = _callback_call_by_sid(db, call_sid)
         if call is None:
@@ -322,6 +382,7 @@ def build_callback_status(
     status = _normalize_status(form.get("CallStatus", ""))
     if _CALL_SID.fullmatch(call_sid) is None:
         return WebhookResult(404, "unknown call", "text/plain")
+    remember_attempt_sid(factory, call_sid=call_sid, query=query, call_type=CallType.CUSTOMER_CALLBACK)
     with write_lock, factory() as db:
         call = _callback_call_by_sid(db, call_sid)
         if call is None:

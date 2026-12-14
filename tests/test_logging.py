@@ -39,6 +39,22 @@ def test_json_formatter_masks_arguments() -> None:
     assert "0100" in payload["message"]
 
 
+def test_log_filter_redacts_api_keys() -> None:
+    record = logging.LogRecord(
+        name="speakease.test",
+        level=logging.ERROR,
+        pathname=__file__,
+        lineno=1,
+        msg="provider failed key=%s",
+        args=("sk-ant-api03-secretvalue",),
+        exc_info=None,
+    )
+    assert PhoneMaskFilter().filter(record) is True
+    message = record.getMessage()
+    assert "sk-ant-api03-secretvalue" not in message
+    assert "[redacted]" in message
+
+
 def test_configure_logging_is_idempotent() -> None:
     configure_logging("INFO")
     logger = logging.getLogger("speakease")

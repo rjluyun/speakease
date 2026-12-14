@@ -258,6 +258,52 @@ def test_repeated_invalid_logins_are_rate_limited(admin_client: TestClient) -> N
     assert _session_headers(still) == []
 
 
+def _login_as(client: TestClient, password: str, forwarded_for: str):
+    page = client.get("/admin/login", headers={"X-Forwarded-For": forwarded_for})
+    token = _csrf(page.text)
+    return client.post(
+        "/admin/login",
+        data={"password": password, "csrf_token": token},
+        headers={"X-Forwarded-For": forwarded_for},
+        follow_redirects=False,
+    )
+
+
+def test_rate_limit_ignores_forwarded_for_until_hops_are_configured(admin_client: TestClient) -> None:
+    assert app.state.settings.trusted_proxy_hops == 0
+    assert _login_as(admin_client, WRONG_PASSWORD, "203.0.113.8").status_code == 401
+    assert _login_as(admin_client, WRONG_PASSWORD, "203.0.113.9").status_code == 401
+    blocked = _login_as(admin_client, WRONG_PASSWORD, "198.51.100.10")
+    assert blocked.status_code == 429
+
+
+def test_rate_limit_uses_the_rightmost_trusted_hop(admin_client: TestClient) -> None:
+    app.state.settings = app.state.settings.model_copy(update={"trusted_proxy_hops": 1})
+    login_limiter.reset()
+    assert _login_as(admin_client, WRONG_PASSWORD, "198.51.100.10, 203.0.113.8").status_code == 401
+    assert _login_as(admin_client, WRONG_PASSWORD, "203.0.113.8").status_code == 401
+    assert _login_as(admin_client, WRONG_PASSWORD, "203.0.113.8").status_code == 429
+    assert _login_as(admin_client, PASSWORD, "1.2.3.4, 203.0.113.8").status_code == 429
+    other = _login_as(admin_client, PASSWORD, "203.0.113.8, 203.0.113.9")
+    assert other.status_code == 303
+    assert _session_headers(other)
+
+
+def test_rate_limit_falls_back_when_the_chain_is_short_or_invalid(admin_client: TestClient) -> None:
+    app.state.settings = app.state.settings.model_copy(
+        update={"trusted_proxy_hops": 2, "admin_login_max_failures": 2}
+    )
+    login_limiter.reset()
+    assert _login_as(admin_client, WRONG_PASSWORD, "203.0.113.8").status_code == 401
+    assert _login_as(admin_client, WRONG_PASSWORD, "not-an-ip").status_code == 429
+    login_limiter.reset()
+    app.state.settings = app.state.settings.model_copy(update={"trusted_proxy_hops": 2, "admin_login_max_failures": 3})
+    assert _login_as(admin_client, WRONG_PASSWORD, "198.51.100.4, 203.0.113.8, 10.0.0.8").status_code == 401
+    assert _login_as(admin_client, WRONG_PASSWORD, "203.0.113.8, 10.0.0.9").status_code == 401
+    assert _login_as(admin_client, WRONG_PASSWORD, "203.0.113.8, 10.0.0.7").status_code == 429
+    assert _login_as(admin_client, PASSWORD, "1.1.1.1, 203.0.113.8, 10.1.1.1").status_code == 429
+
+
 def test_rate_limit_window_expires(admin_client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
     start = datetime(2026, 6, 1, tzinfo=timezone.utc)
     monkeypatch.setattr(clock, "utcnow", lambda: start)

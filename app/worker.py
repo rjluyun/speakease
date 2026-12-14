@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.config import Settings
 from app.recovery import recover_on_startup
+from app.retention import purge_expired_requests
 from app.voice.callback_service import process_next_callback
 from app.voice.dialer import CallDialer
 from app.voice.outbound_service import process_next_outbound
@@ -45,6 +46,12 @@ class OutboundWorker:
                 logger.exception("startup recovery failed")
         while not self._stop.is_set():
             try:
+                if self.settings.data_retention_days > 0:
+                    await asyncio.to_thread(
+                        purge_expired_requests,
+                        self.factory,
+                        retention_days=self.settings.data_retention_days,
+                    )
                 dialer = self.dialer_provider()
                 await asyncio.to_thread(
                     process_next_outbound,

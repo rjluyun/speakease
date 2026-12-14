@@ -189,6 +189,8 @@ class CallTransaction(Base):
         nullable=False,
     )
     twilio_call_sid: Mapped[str] = mapped_column(String(64), nullable=False)
+    # Set when ConversationRelay setup accepts the call token. A second setup is rejected.
+    relay_nonce: Mapped[str | None] = mapped_column(String(32), nullable=True)
     call_type: Mapped[CallType] = mapped_column(_enum(CallType), nullable=False)
     call_status: Mapped[str] = mapped_column(String(32), nullable=False)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

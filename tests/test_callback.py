@@ -8,6 +8,7 @@ import logging
 import time
 from datetime import timedelta, timezone
 from decimal import Decimal
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from fastapi.testclient import TestClient
@@ -384,8 +385,13 @@ def _play(client: TestClient, dialer: FakeDialer, *, answered_by: str = "human")
     assert placed["to"] != TARGET
     assert placed["machine_detection"] == "DetectMessageEnd"
     assert placed.get("record") is not True
-    assert placed["twiml_url"].endswith(CALLBACK_TWIML_PATH)
-    assert placed["status_callback_url"].endswith(CALLBACK_STATUS_PATH)
+    assert placed["time_limit_seconds"] == app.state.settings.max_call_duration_seconds
+    twiml = urlsplit(str(placed["twiml_url"]))
+    status = urlsplit(str(placed["status_callback_url"]))
+    assert twiml.path == CALLBACK_TWIML_PATH
+    assert status.path == CALLBACK_STATUS_PATH
+    assert parse_qs(twiml.query)["attempt"] == parse_qs(status.query)["attempt"]
+    assert len(parse_qs(twiml.query)["attempt"][0]) == 32
     call_sid = "CA" + f"{len(dialer.calls):032x}"
     body = _post_callback(client, _callback_form(call_sid, AnsweredBy=answered_by))
     assert body.status_code == 200
@@ -950,6 +956,111 @@ def test_twilio_dialer_passes_machine_detection_and_does_not_record(monkeypatch:
         assert created["to"] == CUSTOMER
         assert created["machine_detection"] == "DetectMessageEnd"
         assert created["record"] is False
+        assert created["time_limit"] == 60
         assert "url" in created
     finally:
         settings.twilio_account_sid = previous_sid
+
+
+class _Crash(BaseException):
+    """Process death after the attempt row is committed and Twilio may have accepted."""
+
+
+class _CrashDialer:
+    def __init__(self) -> None:
+        self.calls: list[dict[str, object]] = []
+
+    def place_call(self, **kwargs: object) -> str:
+        self.calls.append(dict(kwargs))
+        raise _Crash()
+
+
+def test_callback_crash_reconciles_no_answer_without_a_second_dial(flow) -> None:
+    client, _dialer, _intake, _outbound = flow
+    request_id = _store_completed(ScenarioType.FOOD_ORDER, Outcome.UNSUCCESSFUL, {"reason": "The desk was busy."})
+    crashed = _CrashDialer()
+    with pytest.raises(_Crash):
+        process_next_callback(app.state.settings, app.state.session_factory, crashed)
+    assert len(crashed.calls) == 1
+    assert _load(request_id).callback_status == CallbackStatus.IN_PROGRESS
+    pending = _calls(request_id)
+    assert len(pending) == 1
+    assert str(pending[0].twilio_call_sid).startswith("PD")
+
+    call_sid = "CA" + "ab" * 16
+    form = {"CallSid": call_sid, "CallStatus": "no-answer", "From": TWILIO_FROM, "To": CUSTOMER}
+    status_url = str(crashed.calls[0]["status_callback_url"])
+    query = urlsplit(status_url).query
+    rejected = client.post(
+        f"{CALLBACK_STATUS_PATH}?{query}",
+        data=form,
+        headers={
+            "X-Twilio-Signature": _sign(form, f"https://speakease.example.com{CALLBACK_STATUS_PATH}"),
+            "X-Forwarded-Proto": "https",
+        },
+    )
+    assert rejected.status_code == 403
+    assert str(_calls(request_id)[0].twilio_call_sid).startswith("PD")
+    accepted = client.post(
+        f"{CALLBACK_STATUS_PATH}?{query}",
+        data=form,
+        headers={"X-Twilio-Signature": _sign(form, status_url), "X-Forwarded-Proto": "https"},
+    )
+    assert accepted.status_code == 200
+    request = _load(request_id)
+    assert request.callback_status == CallbackStatus.FAILED
+    assert request.outcome == Outcome.UNSUCCESSFUL
+    assert _calls(request_id)[0].twilio_call_sid == call_sid
+    assert process_next_callback(app.state.settings, app.state.session_factory, crashed) == "idle"
+    assert len(crashed.calls) == 1
+
+
+def test_callback_restart_with_a_pending_attempt_does_not_redial(flow) -> None:
+    _client, dialer, _intake, _outbound = flow
+    request_id = _store_completed(ScenarioType.SUPPORT_INQUIRY, Outcome.UNCERTAIN, {"reason": "acceptance unknown"})
+    crashed = _CrashDialer()
+    with pytest.raises(_Crash):
+        process_next_callback(app.state.settings, app.state.session_factory, crashed)
+    assert recover_interrupted_callbacks(app.state.session_factory, app.state.settings) == 1
+    request = _load(request_id)
+    assert request.callback_status == CallbackStatus.FAILED
+    assert request.outcome == Outcome.UNCERTAIN
+    assert process_next_callback(app.state.settings, app.state.session_factory, dialer) == "idle"
+    assert dialer.calls == []
+    assert len(crashed.calls) == 1
+
+
+def test_lookup_attempt_matches_the_unique_param(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict[str, object] = {}
+    token = "ab" * 16
+
+    class _Call:
+        def __init__(self, sid: str, url: str) -> None:
+            self.sid = sid
+            self.url = url
+            self.status_callback = ""
+
+    class _Calls:
+        def list(self, **kwargs: object) -> list[_Call]:
+            seen.update(kwargs)
+            return [
+                _Call("CA" + "11" * 16, "https://speakease.example.com/twilio/voice/callback"),
+                _Call("CA" + "22" * 16, f"https://speakease.example.com/twilio/voice/callback?attempt={token}"),
+            ]
+
+    class _Client:
+        def __init__(self, *_args: object) -> None:
+            self.calls = _Calls()
+
+    settings = app.state.settings
+    previous = settings.twilio_account_sid
+    settings.twilio_account_sid = "ACaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    monkeypatch.setattr("app.voice.dialer.Client", _Client)
+    try:
+        found = TwilioDialer(settings).lookup_attempt(attempt=token, to=CUSTOMER, from_number=TWILIO_FROM)
+    finally:
+        settings.twilio_account_sid = previous
+    assert found == "CA" + "22" * 16
+    assert seen["to"] == CUSTOMER
+    assert seen["from_"] == TWILIO_FROM
+    assert seen["limit"] == 20

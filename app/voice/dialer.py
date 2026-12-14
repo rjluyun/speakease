@@ -78,3 +78,26 @@ class TwilioDialer:
         if not isinstance(sid, str) or not sid.startswith("CA"):
             raise OutboundDialError("Twilio did not return a call sid")
         return sid
+
+    def lookup_attempt(self, *, attempt: str, to: str, from_number: str) -> str | None:
+        """Find a call whose URL contains ``attempt``, or None when it does not.
+
+        Used after a restart when a placeholder row was committed and the
+        CallSid was never stored. A miss means Twilio has no matching call.
+        """
+        account_sid = (self._settings.twilio_account_sid or "").strip()
+        secret = self._settings.twilio_auth_token
+        token = secret.get_secret_value().strip() if secret is not None else ""
+        if not account_sid or not token or not attempt or not to or not from_number:
+            return None
+        client = Client(account_sid, token)
+        needle = f"attempt={attempt}"
+        for call in client.calls.list(to=to, from_=from_number, limit=20):
+            url = str(getattr(call, "url", "") or "")
+            status_callback = str(getattr(call, "status_callback", "") or "")
+            if needle not in url and needle not in status_callback:
+                continue
+            sid = getattr(call, "sid", None)
+            if isinstance(sid, str) and sid.startswith("CA"):
+                return sid
+        return None

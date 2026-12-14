@@ -17,10 +17,19 @@ os.environ["ANTHROPIC_MODEL"] = "claude-haiku-4-5"
 import pytest
 from sqlalchemy.orm import Session
 
+from app.voice.security import reset_consumed_call_tokens
+
 import app.scenarios  # noqa: F401  (registers all five scenarios)
 from app.db import Base, get_engine, get_session_factory
 from app.enums import CallbackStatus, RequestStatus, ScenarioType
 from app.models import ServiceRequest, Target
+
+
+@pytest.fixture(autouse=True)
+def _reset_call_token_replay() -> None:
+    reset_consumed_call_tokens()
+    yield
+    reset_consumed_call_tokens()
 
 
 @pytest.fixture

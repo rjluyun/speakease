@@ -4,9 +4,24 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from datetime import datetime, timezone
 
 from app.phone import mask_text, mask_value
+
+_SECRET = re.compile(r"(?i)\b(?:sk-ant-[A-Za-z0-9_-]{4,}|bearer\s+[A-Za-z0-9._~+/-]{8,})")
+
+
+def scrub_secrets(text: str) -> str:
+    """Remove recognizable API-key and bearer-token shapes from a log line."""
+    return _SECRET.sub("[redacted]", text)
+
+
+def _clean(value: object) -> object:
+    cleaned = mask_value(value)
+    if isinstance(cleaned, str):
+        return scrub_secrets(cleaned)
+    return cleaned
 
 _CONFIGURED = False
 
@@ -16,12 +31,12 @@ class PhoneMaskFilter(logging.Filter):
 
     def filter(self, record: logging.LogRecord) -> bool:
         if isinstance(record.msg, str):
-            record.msg = mask_text(record.msg)
+            record.msg = scrub_secrets(mask_text(record.msg))
         if record.args:
             if isinstance(record.args, dict):
-                record.args = {key: mask_value(item) for key, item in record.args.items()}
+                record.args = {key: _clean(item) for key, item in record.args.items()}
             else:
-                record.args = tuple(mask_value(item) for item in record.args)
+                record.args = tuple(_clean(item) for item in record.args)
         return True
 
 

@@ -9,7 +9,13 @@ from twilio.request_validator import RequestValidator
 
 from app import clock
 from app.voice.llm import ModelTurnParser
-from app.voice.security import issue_call_token, reconstruct_public_url, verify_call_token
+from app.voice.security import (
+    INBOUND_TOKEN_PURPOSE,
+    OUTBOUND_TOKEN_PURPOSE,
+    issue_call_token,
+    reconstruct_public_url,
+    verify_call_token,
+)
 from app.voice.twiml import conversation_relay_twiml
 
 SECRET = "test-auth-token"
@@ -69,6 +75,17 @@ def test_token_is_bound_to_call_sid_and_expires() -> None:
     assert verify_call_token("not-a-token", SID, SECRET) is False
     expired = issue_call_token(SID, SECRET, ttl_seconds=30, now=clock.utcnow() - timedelta(seconds=120))
     assert verify_call_token(expired, SID, SECRET) is False
+
+
+def test_consumed_token_cannot_be_replayed_and_wrong_leg_is_rejected() -> None:
+    token = issue_call_token(SID, SECRET, ttl_seconds=120, purpose=INBOUND_TOKEN_PURPOSE)
+    outbound = issue_call_token(SID, SECRET, ttl_seconds=120, purpose=OUTBOUND_TOKEN_PURPOSE)
+    assert verify_call_token(outbound, SID, SECRET, purpose=INBOUND_TOKEN_PURPOSE, consume=True) is False
+    assert verify_call_token(token, SID, SECRET, purpose=OUTBOUND_TOKEN_PURPOSE, consume=True) is False
+    assert verify_call_token(token, SID, SECRET, consume=True) is True
+    assert verify_call_token(token, SID, SECRET, consume=True) is False
+    assert verify_call_token(token, SID, SECRET) is False
+    assert verify_call_token(outbound, SID, SECRET, purpose=OUTBOUND_TOKEN_PURPOSE, consume=True) is True
 
 
 def test_twiml_puts_the_token_in_a_parameter_not_the_url() -> None:

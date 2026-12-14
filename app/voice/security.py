@@ -16,7 +16,9 @@ import base64
 import hashlib
 import hmac
 import json
+import re
 import secrets
+import threading
 from datetime import datetime
 from urllib.parse import parse_qs, urlparse
 
@@ -31,6 +33,10 @@ _PURPOSES = frozenset({INBOUND_TOKEN_PURPOSE, OUTBOUND_TOKEN_PURPOSE})
 _SKEW_SECONDS = 5
 _MAX_TOKEN_LENGTH = 500
 _TOKEN_QUERY_KEYS = {"token", "calltoken", "call_token", "call-token"}
+_NONCE = re.compile(r"^[0-9a-f]{16}$")
+_CONSUMED_LIMIT = 4096
+_consumed: dict[str, int] = {}
+_consumed_lock = threading.Lock()
 
 
 def first_header(value: str | None) -> str | None:
@@ -141,6 +147,29 @@ def issue_call_token(
     return f"{body}.{signature}"
 
 
+def call_token_nonce(token: object) -> str | None:
+    """Return the nonce from a token body. The caller must already have verified it."""
+    if not isinstance(token, str) or "." not in token:
+        return None
+    body = token.split(".", 1)[0]
+    try:
+        payload = json.loads(_b64decode(body))
+    except (ValueError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    nonce = payload.get("nonce")
+    if isinstance(nonce, str) and _NONCE.fullmatch(nonce):
+        return nonce
+    return None
+
+
+def reset_consumed_call_tokens() -> None:
+    """Drop the in-process replay cache. Tests use this between cases."""
+    with _consumed_lock:
+        _consumed.clear()
+
+
 def verify_call_token(
     token: object,
     call_sid: object,
@@ -148,10 +177,13 @@ def verify_call_token(
     *,
     now: datetime | None = None,
     purpose: str = INBOUND_TOKEN_PURPOSE,
+    consume: bool = False,
 ) -> bool:
     """Return True when ``token`` is signed, unexpired, and bound to ``call_sid``.
 
     ``purpose`` keeps an inbound customer token from opening the outbound socket.
+    ``consume`` marks the nonce used. A second accept of that nonce fails, including
+    a later check that does not consume again. A rejected token is not consumed.
     """
     if not secret or not isinstance(token, str) or not isinstance(call_sid, str):
         return False
@@ -173,13 +205,35 @@ def verify_call_token(
         return False
     if payload.get("sid") != call_sid:
         return False
+    nonce = payload.get("nonce")
+    if not isinstance(nonce, str) or _NONCE.fullmatch(nonce) is None:
+        return False
     exp = payload.get("exp")
     if isinstance(exp, bool) or not isinstance(exp, int):
         return False
     moment = now or clock.utcnow()
-    if exp < int(moment.timestamp()) - _SKEW_SECONDS:
+    now_stamp = int(moment.timestamp())
+    if exp < now_stamp - _SKEW_SECONDS:
         return False
+    key = f"{purpose}:{nonce}"
+    with _consumed_lock:
+        _drop_consumed(now_stamp)
+        if key in _consumed:
+            return False
+        if consume:
+            _consumed[key] = exp
+            _drop_consumed(now_stamp)
     return True
+
+
+def _drop_consumed(now_stamp: int) -> None:
+    expired = [key for key, exp in _consumed.items() if exp < now_stamp - _SKEW_SECONDS]
+    for key in expired:
+        _consumed.pop(key, None)
+    overflow = len(_consumed) - _CONSUMED_LIMIT
+    if overflow > 0:
+        for key in list(_consumed)[:overflow]:
+            _consumed.pop(key, None)
 
 
 def query_has_call_token(query: str) -> bool:

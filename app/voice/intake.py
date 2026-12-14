@@ -170,13 +170,39 @@ def coerce_scenario(value: object) -> ScenarioType | None:
         return None
 
 
+# Model output cannot choose a number, a status, or skip the server's approval.
+_DROPPED_FIELDS = frozenset(
+    {
+        "phone",
+        "phone_number",
+        "customer_phone",
+        "target_phone",
+        "to",
+        "from",
+        "from_number",
+        "dial",
+        "outcome",
+        "request_status",
+        "callback_status",
+        "call_sid",
+        "twilio_call_sid",
+        "target_id",
+        "authorized",
+        "skip_approval",
+        "skip_confirmation",
+    }
+)
+
+
 def scalar_fields(payload: dict) -> tuple[ScenarioType | None, dict[str, Any]]:
     scenario = coerce_scenario(payload.get("scenario"))
     raw = payload.get("fields")
     fields: dict[str, Any] = {}
     if isinstance(raw, dict):
         for key, value in raw.items():
-            if isinstance(key, str) and (value is None or isinstance(value, (str, int, float, bool))):
+            if not isinstance(key, str) or key.strip().casefold() in _DROPPED_FIELDS:
+                continue
+            if value is None or isinstance(value, (str, int, float, bool)):
                 fields[key] = value
     return scenario, fields
 

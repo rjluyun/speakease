@@ -160,6 +160,21 @@ def build_webhook_result(
     return _connect(settings, secret, call_sid)
 
 
+def claim_relay_nonce(factory: sessionmaker[Session], call_sid: str, nonce: str) -> bool:
+    """Record the setup nonce once. A repeat, including after restart, is rejected."""
+    if not nonce:
+        return False
+    with _DB_LOCK, factory() as db:
+        call = db.scalar(select(CallTransaction).where(CallTransaction.twilio_call_sid == call_sid))
+        if call is None or call.relay_nonce:
+            db.rollback()
+            return False
+        call.relay_nonce = nonce
+        call.updated_at = clock.utcnow()
+        db.commit()
+        return True
+
+
 def load_call(factory: sessionmaker[Session], call_sid: str) -> CallContext | None:
     with _DB_LOCK, factory() as db:
         call = db.scalar(select(CallTransaction).where(CallTransaction.twilio_call_sid == call_sid))
@@ -196,6 +211,9 @@ def remember_scenario(factory: sessionmaker[Session], request_id: uuid.UUID, sce
             db.commit()
 
 
+_PAUSED = "This test line is paused, so I can't approve a new request. Please try again later."
+
+
 def authorize_inbound(
     factory: sessionmaker[Session],
     *,
@@ -203,8 +221,14 @@ def authorize_inbound(
     scenario: ScenarioType,
     payload_input: dict,
     budget: Decimal | None,
+    blocked: bool = False,
 ) -> tuple[bool, str]:
-    """Validate again, link the allowlisted target, and enqueue the outbound job."""
+    """Validate again, link the allowlisted target, and enqueue the outbound job.
+
+    ``blocked`` is the emergency kill switch. It refuses a new authorization
+    and does not enqueue a dial. A request that is already authorized is left
+    as it is so a switch flipped after approval does not erase that decision.
+    """
     with _DB_LOCK, factory() as db:
         request = db.get(ServiceRequest, request_id)
         if request is None:
@@ -215,6 +239,8 @@ def authorize_inbound(
             return True, GOODBYE
         if request.request_status != RequestStatus.IN_PROGRESS:
             return False, "This test call is already closed."
+        if blocked:
+            return False, _PAUSED
         try:
             validated = registry.get(scenario).validate_payload(payload_input, authorized_budget=budget)
         except ScenarioValidationError:
