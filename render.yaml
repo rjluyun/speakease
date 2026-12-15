@@ -1,8 +1,17 @@
 # SpeakEase AI — one web service and one Postgres database.
 # The web service is pinned to a single instance and one uvicorn worker so the
-# in-process worker and WebSocket sessions are not split across processes.
-# Free web services sleep after inactivity; move this service to an always-on
-# plan before hackathon judging.
+# in-process worker and WebSocket sessions stay in the same process.
+#
+# Migrations run in startCommand. Render documents preDeployCommand for paid
+# web services, private services, and background workers. This file stays on
+# plan: free so syncing it does not buy a paid instance. `alembic upgrade head`
+# is safe to run on every boot. After an always-on upgrade, that one command
+# can move to preDeployCommand. Keep `python -m app.seed` in the start command
+# so the allowlist matches the environment.
+#
+# Free web services spin down after 15 minutes without inbound traffic.
+# Upgrade to an always-on plan before judging. See docs/DEPLOYMENT.md.
+# Secret values stay out of this file. Those keys use sync: false.
 
 databases:
   - name: speakease-db
@@ -39,6 +48,16 @@ services:
         value: "true"
       - key: TEST_TARGET_PHONE
         sync: false
+      - key: TEST_TARGET_PHONE_FOOD_ORDER
+        sync: false
+      - key: TEST_TARGET_PHONE_SUPPORT_INQUIRY
+        sync: false
+      - key: TEST_TARGET_PHONE_APPOINTMENT_BOOKING
+        sync: false
+      - key: TEST_TARGET_PHONE_RESTAURANT_RESERVATION
+        sync: false
+      - key: TEST_TARGET_PHONE_ITEM_AVAILABILITY
+        sync: false
       - key: TWILIO_ACCOUNT_SID
         sync: false
       - key: TWILIO_AUTH_TOKEN
@@ -57,6 +76,8 @@ services:
         value: "120"
       - key: INBOUND_SILENCE_SECONDS
         value: "15"
+      - key: INBOUND_SILENCE_PROMPTS
+        value: "1"
       - key: OUTBOUND_POLL_SECONDS
         value: "2"
       - key: OUTBOUND_RING_TIMEOUT_SECONDS
