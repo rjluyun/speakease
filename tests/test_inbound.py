@@ -16,6 +16,7 @@ from sqlalchemy import func, select
 from starlette.websockets import WebSocketDisconnect
 from twilio.request_validator import RequestValidator
 
+from app import clock
 from app.db import Base
 from app.enums import CallType, CallbackStatus, JobStatus, JobType, RequestStatus, ScenarioType
 from app.log_setup import PhoneMaskFilter
@@ -29,8 +30,8 @@ from app.voice.security import (
     reset_consumed_call_tokens,
     verify_call_token,
 )
-from app.voice.service import authorize_inbound
-from app.voice.twiml import INBOUND_PATH
+from app.voice.service import STALE_INBOUND_MARGIN_SECONDS, authorize_inbound
+from app.voice.twiml import INBOUND_ACTION_PATH, INBOUND_PATH
 from tests.voice_fakes import ScriptedModel
 
 AUTH = "test-auth-token"
@@ -782,6 +783,195 @@ def test_kill_switch_blocks_new_authorization(voice) -> None:
     assert request.target_id is None
     assert request.request_status != RequestStatus.AUTHORIZED
     assert _jobs(request.request_id) == []
+
+
+def _action_form(call_sid: str, **extra: str) -> dict[str, str]:
+    form = {
+        "CallSid": call_sid,
+        "From": PHONE,
+        "To": "+15555550199",
+        "Direction": "inbound",
+        "AccountSid": "ACaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    }
+    form.update(extra)
+    return form
+
+
+def _post_action(client: TestClient, params: dict[str, str], *, signature: str | None = None):
+    url = f"{app.state.settings.public_base_url}{INBOUND_ACTION_PATH}"
+    headers = {
+        "X-Twilio-Signature": signature if signature is not None else _sign(params, url),
+        "X-Forwarded-Proto": "https",
+        "Host": "speakease.example.com",
+    }
+    return client.post(INBOUND_ACTION_PATH, data=params, headers=headers)
+
+
+def _open_inbound(call_sid: str, *, age_seconds: int) -> object:
+    started = clock.utcnow() - timedelta(seconds=age_seconds)
+    holder = ServiceRequest(
+        customer_phone="+15555550111",
+        scenario_type=ScenarioType.FOOD_ORDER,
+        request_status=RequestStatus.IN_PROGRESS,
+        callback_status=CallbackStatus.PENDING,
+    )
+    with app.state.session_factory() as db:
+        db.add(holder)
+        db.flush()
+        db.add(
+            CallTransaction(
+                request_id=holder.request_id,
+                twilio_call_sid=call_sid,
+                call_type=CallType.CUSTOMER_INBOUND,
+                call_status="in-progress",
+                started_at=started,
+            )
+        )
+        db.commit()
+        return holder.request_id
+
+
+def test_failed_relay_action_releases_the_concurrent_cap(voice) -> None:
+    client, _model = voice
+    call_sid = _sid(80)
+    opened = _post(client, _form(call_sid))
+    assert opened.status_code == 200
+    action = app.state.settings.public_base_url + INBOUND_ACTION_PATH
+    assert f'action="{action}"' in opened.text
+    assert 'method="POST"' in opened.text
+    busy = _post(client, _form(_sid(81)))
+    assert "another test call" in busy.text
+    assert "ConversationRelay" not in busy.text
+
+    failed = _action_form(call_sid, CallStatus="in-progress", SessionStatus="failed", ErrorCode="31901")
+    rejected = _post_action(
+        client,
+        failed,
+        signature=_sign(failed, "http://testserver" + INBOUND_ACTION_PATH),
+    )
+    assert rejected.status_code == 403
+    assert "another test call" in _post(client, _form(_sid(82))).text
+
+    closed = _post_action(client, failed)
+    assert closed.status_code == 200
+    assert "<Hangup" in closed.text
+    request = _request_for(call_sid)
+    assert request.request_status == RequestStatus.INCOMPLETE
+    assert request.callback_status == CallbackStatus.SKIPPED
+    assert request.failure_reason == "Conversation relay session failed (31901)"
+    with app.state.session_factory() as db:
+        call = db.scalar(select(CallTransaction).where(CallTransaction.twilio_call_sid == call_sid))
+        assert call is not None
+        assert call.ended_at is not None
+        assert call.call_status == "failed"
+        ended_at = call.ended_at
+    again = _post_action(client, failed)
+    assert again.status_code == 200
+    request = _request_for(call_sid)
+    assert request.failure_reason == "Conversation relay session failed (31901)"
+    with app.state.session_factory() as db:
+        call = db.scalar(select(CallTransaction).where(CallTransaction.twilio_call_sid == call_sid))
+        assert call is not None
+        assert call.ended_at == ended_at
+    nxt = _post(client, _form(_sid(83)))
+    assert "ConversationRelay" in nxt.text
+    assert "another test call" not in nxt.text
+
+
+def test_progress_callback_does_not_release_the_cap(voice) -> None:
+    client, _model = voice
+    call_sid = _sid(84)
+    assert "ConversationRelay" in _post(client, _form(call_sid)).text
+    progress = _post_action(client, _action_form(call_sid, CallStatus="in-progress"))
+    assert progress.status_code == 200
+    assert progress.text == "ok"
+    with app.state.session_factory() as db:
+        call = db.scalar(select(CallTransaction).where(CallTransaction.twilio_call_sid == call_sid))
+        assert call is not None
+        assert call.ended_at is None
+    assert "another test call" in _post(client, _form(_sid(85))).text
+
+
+def test_completed_status_callback_releases_an_abandoned_call(voice) -> None:
+    client, _model = voice
+    call_sid = _sid(86)
+    assert "ConversationRelay" in _post(client, _form(call_sid)).text
+    done = _post_action(client, _action_form(call_sid, CallStatus="completed"))
+    assert done.status_code == 200
+    assert done.text == "ok"
+    request = _request_for(call_sid)
+    assert request.request_status == RequestStatus.INCOMPLETE
+    assert request.failure_reason == "Caller disconnected before approval"
+    with app.state.session_factory() as db:
+        call = db.scalar(select(CallTransaction).where(CallTransaction.twilio_call_sid == call_sid))
+        assert call is not None
+        assert call.ended_at is not None
+        assert call.call_status == "completed"
+    assert "ConversationRelay" in _post(client, _form(_sid(87))).text
+
+
+def test_relay_end_after_approval_closes_the_row_without_demoting(voice) -> None:
+    client, _model = voice
+    call_sid = _sid(88)
+    assert "ConversationRelay" in _post(client, _form(call_sid)).text
+    request = _request_for(call_sid)
+    with app.state.session_factory() as db:
+        row = db.get(ServiceRequest, request.request_id)
+        assert row is not None
+        row.scenario_type = ScenarioType.FOOD_ORDER
+        row.request_status = RequestStatus.AUTHORIZED
+        db.commit()
+    ended = _post_action(client, _action_form(call_sid, CallStatus="in-progress", SessionStatus="ended"))
+    assert ended.status_code == 200
+    assert "<Hangup" in ended.text
+    request = _request_for(call_sid)
+    assert request.request_status == RequestStatus.AUTHORIZED
+    assert request.failure_reason is None
+    with app.state.session_factory() as db:
+        call = db.scalar(select(CallTransaction).where(CallTransaction.twilio_call_sid == call_sid))
+        assert call is not None
+        assert call.ended_at is not None
+        assert call.error_message is None
+    assert "ConversationRelay" in _post(client, _form(_sid(89))).text
+
+
+def test_stale_inbound_row_is_not_counted_toward_the_cap(voice) -> None:
+    client, _model = voice
+    settings = app.state.settings
+    call_sid = _sid(90)
+    age = settings.max_call_duration_seconds + STALE_INBOUND_MARGIN_SECONDS + 30
+    request_id = _open_inbound(call_sid, age_seconds=age)
+    opened = _post(client, _form(_sid(91)))
+    assert "ConversationRelay" in opened.text
+    assert "another test call" not in opened.text
+    with app.state.session_factory() as db:
+        call = db.scalar(select(CallTransaction).where(CallTransaction.twilio_call_sid == call_sid))
+        assert call is not None
+        assert call.ended_at is not None
+        assert call.call_status == "failed"
+        request = db.get(ServiceRequest, request_id)
+        assert request is not None
+        assert request.request_status == RequestStatus.INCOMPLETE
+        assert request.callback_status == CallbackStatus.SKIPPED
+        assert request.failure_reason == "Inbound call exceeded the maximum duration without closing"
+
+
+def test_inbound_call_inside_the_stale_margin_still_holds_the_cap(voice) -> None:
+    client, _model = voice
+    settings = app.state.settings
+    call_sid = _sid(92)
+    age = settings.max_call_duration_seconds + STALE_INBOUND_MARGIN_SECONDS - 30
+    request_id = _open_inbound(call_sid, age_seconds=age)
+    busy = _post(client, _form(_sid(93)))
+    assert "another test call" in busy.text
+    assert "ConversationRelay" not in busy.text
+    with app.state.session_factory() as db:
+        call = db.scalar(select(CallTransaction).where(CallTransaction.twilio_call_sid == call_sid))
+        assert call is not None
+        assert call.ended_at is None
+        request = db.get(ServiceRequest, request_id)
+        assert request is not None
+        assert request.request_status == RequestStatus.IN_PROGRESS
 
 
 def test_claude_timeout_asks_the_caller_to_repeat(voice) -> None:

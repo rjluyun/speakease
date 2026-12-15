@@ -46,7 +46,7 @@ from app.voice.attempts import (
 )
 from app.voice.dialer import CallDialer
 from app.voice.security import first_header, reconstruct_public_url, twilio_signature_is_valid
-from app.voice.service import WebhookResult
+from app.voice.service import WebhookResult, release_stale_inbound_calls
 from app.voice.twiml import CALLBACK_STATUS_PATH, CALLBACK_TWIML_PATH, callback_message_twiml, hangup
 
 logger = logging.getLogger("speakease.callback")
@@ -74,6 +74,7 @@ def process_next_callback(settings: Settings, factory: sessionmaker[Session], di
         return "no_caller_id"
     with write_lock, factory() as db:
         moment = clock.utcnow()
+        release_stale_inbound_calls(db, settings)
         if _open_call_count(db) >= settings.max_concurrent_calls:
             return "concurrency"
         if _callback_calls_today(db, moment) >= settings.daily_request_cap:

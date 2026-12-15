@@ -3,6 +3,12 @@
 The webhook creates one request and one CUSTOMER_INBOUND call per CallSid.
 Approval writes the validated payload, links an allowlisted test target, and
 enqueues TARGET_OUTBOUND. Nothing in this module dials.
+
+The concurrent cap counts rows whose ``ended_at`` is still null. A relay
+socket that never connects used to leave that row open. The Connect action
+(and the number status callback on the same path) closes it when Twilio ends
+the session, and a stale-row sweep closes anything older than the duration
+cap plus a margin when the cap is checked.
 """
 
 from __future__ import annotations
@@ -11,7 +17,7 @@ import logging
 import re
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 from sqlalchemy import func, select
@@ -37,11 +43,19 @@ from app.voice.security import (
     reconstruct_public_url,
     twilio_signature_is_valid,
 )
-from app.voice.twiml import conversation_relay_twiml, say_and_hangup
+from app.voice.twiml import conversation_relay_twiml, hangup, say_and_hangup
 
 logger = logging.getLogger("speakease.voice")
 
 _CALL_SID = re.compile(r"^CA[0-9a-fA-F]{32}$")
+# The socket ends the call at MAX_CALL_DURATION_SECONDS. Anything still open
+# this much later never closed, so it must not hold the concurrent cap.
+STALE_INBOUND_MARGIN_SECONDS = 60
+_TERMINAL_CALL_STATUSES = frozenset({"completed", "failed", "busy", "no-answer", "canceled"})
+_TERMINAL_SESSION_STATUSES = frozenset({"ended", "failed", "completed"})
+_ABANDONED = "Caller disconnected before approval"
+_RELAY_FAILED = "Conversation relay session failed"
+_STALE_REASON = "Inbound call exceeded the maximum duration without closing"
 
 
 @dataclass(frozen=True)
@@ -72,32 +86,19 @@ def build_webhook_result(
     forwarded_host: str | None,
     host: str | None,
 ) -> WebhookResult:
-    secret = _secret(settings)
-    if secret is None:
-        logger.error("inbound webhook rejected because TWILIO_AUTH_TOKEN is not configured")
-        return WebhookResult(403, "forbidden", "text/plain")
-    url = reconstruct_public_url(
-        public_base_url=settings.public_base_url,
+    secret, rejected = _authorize_webhook(
+        settings=settings,
+        form=form,
+        signature=signature,
+        signature_settings=signature_settings,
         path=path,
         query=query,
-        forwarded_proto=first_header(forwarded_proto),
-        forwarded_host=first_header(forwarded_host),
-        host=first_header(host),
+        forwarded_proto=forwarded_proto,
+        forwarded_host=forwarded_host,
+        host=host,
     )
-    if not twilio_signature_is_valid(
-        url=url,
-        params=form,
-        signature=signature,
-        auth_token=secret,
-        signature_settings=signature_settings,
-    ):
-        logger.warning("invalid twilio signature")
-        return WebhookResult(403, "forbidden", "text/plain")
-
-    account = form.get("AccountSid")
-    if settings.twilio_account_sid and account and account != settings.twilio_account_sid:
-        logger.warning("inbound webhook account sid mismatch")
-        return WebhookResult(403, "forbidden", "text/plain")
+    if rejected is not None or secret is None:
+        return rejected or WebhookResult(403, "forbidden", "text/plain")
 
     call_sid = form.get("CallSid", "")
     if _CALL_SID.fullmatch(call_sid) is None:
@@ -119,6 +120,7 @@ def build_webhook_result(
                 existing.request_id,
             )
             return _connect(settings, secret, call_sid)
+        release_stale_inbound_calls(db, settings)
         if _daily_count(db, clock.utcnow()) >= settings.daily_request_cap:
             logger.info("daily request cap reached from=%s", phone)
             return _hangup("SpeakEase has reached today's test-call limit. Please try again tomorrow.")
@@ -264,32 +266,110 @@ def authorize_inbound(
         return True, GOODBYE
 
 
-def finish_call(factory: sessionmaker[Session], call_sid: str, reason: str | None) -> None:
+def finish_call(
+    factory: sessionmaker[Session],
+    call_sid: str,
+    reason: str | None,
+    *,
+    call_status: str = "completed",
+) -> None:
     """Close the inbound call. ``reason`` marks an in-progress request incomplete."""
     with _DB_LOCK, factory() as db:
         call = db.scalar(select(CallTransaction).where(CallTransaction.twilio_call_sid == call_sid))
         if call is None:
             return
-        request = db.get(ServiceRequest, call.request_id)
-        if request is not None and reason and request.request_status == RequestStatus.IN_PROGRESS:
-            apply_request_transition(request, RequestStatus.INCOMPLETE, failure_reason=reason[:2000])
-            logger.info(
-                "customer inbound incomplete call_sid=%s request_id=%s reason=%s",
-                call_sid,
-                request.request_id,
-                reason,
-            )
-        if call.ended_at is None:
-            now = clock.utcnow()
-            call.ended_at = now
-            call.call_status = "completed"
-            if call.started_at is not None:
-                delta = (now - _as_utc(call.started_at)).total_seconds()
-                call.duration_seconds = max(0, int(delta))
-            if reason:
-                call.error_message = reason[:500]
-            call.updated_at = now
+        _close_open_inbound(db, call, reason, call_status=call_status)
         db.commit()
+
+
+def release_stale_inbound_calls(db: Session, settings: Settings) -> int:
+    """Mark abandoned inbound rows terminal and commit them.
+
+    The caller holds the database write lock. A row counts as stale when its
+    start (or created time, when start was never stored) is older than
+    ``MAX_CALL_DURATION_SECONDS`` plus ``STALE_INBOUND_MARGIN_SECONDS``.
+    The commit is immediate so a later cap rejection cannot roll it back.
+    """
+    limit = settings.max_call_duration_seconds + STALE_INBOUND_MARGIN_SECONDS
+    cutoff = clock.utcnow() - timedelta(seconds=limit)
+    rows = list(
+        db.scalars(
+            select(CallTransaction)
+            .where(CallTransaction.call_type == CallType.CUSTOMER_INBOUND)
+            .where(CallTransaction.ended_at.is_(None))
+        ).all()
+    )
+    released = 0
+    for call in rows:
+        anchor = call.started_at or call.created_at
+        if _as_utc(anchor) >= cutoff:
+            continue
+        _close_open_inbound(db, call, _STALE_REASON, call_status="failed")
+        released += 1
+        logger.info("stale inbound call released call_sid=%s", call.twilio_call_sid)
+    if released:
+        db.commit()
+    return released
+
+
+def build_inbound_action(
+    *,
+    settings: Settings,
+    factory: sessionmaker[Session],
+    form: dict[str, str],
+    signature: str,
+    signature_settings: str | None,
+    path: str,
+    query: str,
+    forwarded_proto: str | None,
+    forwarded_host: str | None,
+    host: str | None,
+) -> WebhookResult:
+    """Close the inbound row when the relay session or the call itself ends.
+
+    Twilio posts ``SessionStatus`` when ``<Connect action>`` fires. That
+    includes a socket that never connected, and ``CallStatus`` may still be
+    ``in-progress``. The same path accepts the number's status callback:
+    only a terminal ``CallStatus`` closes the row. Progress callbacks leave
+    it open. A request that is already approved stays approved.
+    """
+    _secret_value, rejected = _authorize_webhook(
+        settings=settings,
+        form=form,
+        signature=signature,
+        signature_settings=signature_settings,
+        path=path,
+        query=query,
+        forwarded_proto=forwarded_proto,
+        forwarded_host=forwarded_host,
+        host=host,
+    )
+    if rejected is not None:
+        return rejected
+    call_sid = form.get("CallSid", "")
+    if _CALL_SID.fullmatch(call_sid) is None:
+        return _action_body(form)
+    if not _leg_finished(form):
+        return _action_body(form)
+    session_status = _normalize_status(form.get("SessionStatus", ""))
+    call_status = _normalize_status(form.get("CallStatus", ""))
+    with _DB_LOCK, factory() as db:
+        call = db.scalar(select(CallTransaction).where(CallTransaction.twilio_call_sid == call_sid))
+        if call is None or call.call_type != CallType.CUSTOMER_INBOUND:
+            logger.info("inbound action ignored unknown call_sid=%s", call_sid)
+            return _action_body(form)
+        request = db.get(ServiceRequest, call.request_id)
+        request_status = request.request_status if request is not None else None
+        reason, stored_status = _terminal_close(request_status, form)
+        _close_open_inbound(db, call, reason, call_status=stored_status)
+        db.commit()
+    logger.info(
+        "inbound action closed call_sid=%s session=%s status=%s",
+        call_sid,
+        session_status or "-",
+        call_status or "-",
+    )
+    return _action_body(form)
 
 
 def _enqueue(db: Session, request_id: uuid.UUID) -> None:
@@ -340,3 +420,111 @@ def _as_utc(value: datetime) -> datetime:
     if value.tzinfo is None:
         return value.replace(tzinfo=timezone.utc)
     return value.astimezone(timezone.utc)
+
+
+def _authorize_webhook(
+    *,
+    settings: Settings,
+    form: dict[str, str],
+    signature: str,
+    signature_settings: str | None,
+    path: str,
+    query: str,
+    forwarded_proto: str | None,
+    forwarded_host: str | None,
+    host: str | None,
+) -> tuple[str | None, WebhookResult | None]:
+    """Return the auth token, or a 403 result. The URL is ``PUBLIC_BASE_URL``."""
+    secret = _secret(settings)
+    if secret is None:
+        logger.error("inbound webhook rejected because TWILIO_AUTH_TOKEN is not configured")
+        return None, WebhookResult(403, "forbidden", "text/plain")
+    url = reconstruct_public_url(
+        public_base_url=settings.public_base_url,
+        path=path,
+        query=query,
+        forwarded_proto=first_header(forwarded_proto),
+        forwarded_host=first_header(forwarded_host),
+        host=first_header(host),
+    )
+    if not twilio_signature_is_valid(
+        url=url,
+        params=form,
+        signature=signature,
+        auth_token=secret,
+        signature_settings=signature_settings,
+    ):
+        logger.warning("invalid twilio signature")
+        return None, WebhookResult(403, "forbidden", "text/plain")
+    account = form.get("AccountSid")
+    if settings.twilio_account_sid and account and account != settings.twilio_account_sid:
+        logger.warning("inbound webhook account sid mismatch")
+        return None, WebhookResult(403, "forbidden", "text/plain")
+    return secret, None
+
+
+def _close_open_inbound(db: Session, call: CallTransaction, reason: str | None, *, call_status: str) -> None:
+    """Set ``ended_at``. ``reason`` moves an in-progress request to incomplete."""
+    request = db.get(ServiceRequest, call.request_id)
+    if request is not None and reason and request.request_status == RequestStatus.IN_PROGRESS:
+        stored = reason[:2000]
+        apply_request_transition(request, RequestStatus.INCOMPLETE, failure_reason=stored)
+        logger.info(
+            "customer inbound incomplete call_sid=%s request_id=%s reason=%s",
+            call.twilio_call_sid,
+            request.request_id,
+            stored,
+        )
+    if call.ended_at is None:
+        now = clock.utcnow()
+        call.ended_at = now
+        call.call_status = call_status[:32]
+        if call.started_at is not None:
+            delta = (now - _as_utc(call.started_at)).total_seconds()
+            call.duration_seconds = max(0, int(delta))
+        if reason:
+            call.error_message = reason[:500]
+        call.updated_at = now
+
+
+def _leg_finished(form: dict[str, str]) -> bool:
+    session_status = _normalize_status(form.get("SessionStatus", ""))
+    call_status = _normalize_status(form.get("CallStatus", ""))
+    return session_status in _TERMINAL_SESSION_STATUSES or call_status in _TERMINAL_CALL_STATUSES
+
+
+def _terminal_close(request_status: RequestStatus | None, form: dict[str, str]) -> tuple[str | None, str]:
+    """Reason for an in-progress request, and the call status to store.
+
+    A failed relay records an error even after approval. A normal end does
+    not, so an approved request is not labeled as abandoned.
+    """
+    session_status = _normalize_status(form.get("SessionStatus", ""))
+    call_status = _normalize_status(form.get("CallStatus", ""))
+    failed = session_status == "failed" or call_status in {"failed", "busy", "no-answer", "canceled"}
+    if failed:
+        return _relay_failed_reason(form), "failed"
+    if request_status == RequestStatus.IN_PROGRESS:
+        return _ABANDONED, "completed"
+    return None, "completed"
+
+
+def _relay_failed_reason(form: dict[str, str]) -> str:
+    code = form.get("ErrorCode", "").strip()
+    if code.isdigit() and len(code) <= 8:
+        return f"{_RELAY_FAILED} ({code})"
+    return _RELAY_FAILED
+
+
+def _action_body(form: dict[str, str]) -> WebhookResult:
+    """TwiML when this is the Connect action. Status callbacks ignore the body."""
+    if form.get("SessionStatus", "").strip():
+        return WebhookResult(200, hangup(), "text/xml")
+    return WebhookResult(200, "ok", "text/plain")
+
+
+def _normalize_status(value: str) -> str:
+    status = value.strip().lower().replace("_", "-")
+    if status == "cancelled":
+        return "canceled"
+    return status
