@@ -121,7 +121,6 @@ alembic/             Migrations
 tests/               pytest, with Twilio and Haiku faked
 render.yaml          Single-instance web service and Postgres
 docs/DEPLOYMENT.md   Deploy steps, env vars, Twilio, pre-judging checklist
-docs/submission/     Hackathon submission copy and demo script
 ```
 
 ## Scenario Registry
@@ -278,7 +277,3 @@ This repository does not claim legal, medical, or telecom compliance. The items 
 ## License
 
 MIT. See [LICENSE](LICENSE).
-
-## Submission materials
-
-Hackathon copy, judge steps, and the demo shot list are in [docs/submission/](docs/submission/).

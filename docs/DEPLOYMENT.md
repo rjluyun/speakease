@@ -216,7 +216,7 @@ Do this before a judge calls. Items that spend money or need your accounts are y
 3. Open `https://<PUBLIC_BASE_URL>/health`. Expect `{"status":"ok","version":"0.6.0"}` or a later version you deployed.
 4. Set `PUBLIC_BASE_URL` to that `https` origin. Set the Twilio voice webhook to `POST {PUBLIC_BASE_URL}/twilio/voice/inbound`. Leave the number's status callback empty.
 5. Set `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, and `TWILIO_PHONE_NUMBER`. Set `ANTHROPIC_API_KEY`. Confirm geo permissions for the countries you will call, and that the caller ID may be presented.
-6. Set `TEST_TARGET_PHONE` (and any per-scenario override) to a handset a consenting participant will answer. Run a deploy so `python -m app.seed` activates that number. Fictional `+155555501xx` values are for local tests. They are not a desk that will answer.
+6. Set `TEST_TARGET_PHONE` (and any per-scenario override) to a handset a consenting participant will answer. Run a deploy so `python -m app.seed` activates that number. Fictional 555-01xx values such as `+15555550100` are for local tests. They are not a desk that will answer.
 7. Set caps you can afford: `DAILY_REQUEST_CAP` (blueprint `25`), `MAX_CONCURRENT_CALLS` (blueprint `1`), `MAX_CALL_DURATION_SECONDS` (blueprint `180`), `CALLBACK_MAX_ATTEMPTS` (blueprint `2`).
 8. Generate `ADMIN_PASSWORD_HASH` and `ADMIN_SESSION_SECRET`. Confirm `/admin` shows masked phones and no transcript.
 9. Keep recording off.
