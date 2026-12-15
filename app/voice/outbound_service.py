@@ -54,7 +54,7 @@ from app.voice.security import (
     reconstruct_public_url,
     twilio_signature_is_valid,
 )
-from app.voice.service import WebhookResult
+from app.voice.service import WebhookResult, release_stale_inbound_calls
 from app.voice.twiml import (
     OUTBOUND_STATUS_PATH,
     OUTBOUND_TWIML_PATH,
@@ -104,6 +104,7 @@ def process_next_outbound(settings: Settings, factory: sessionmaker[Session], di
     if not settings.twilio_phone_number:
         return "no_caller_id"
     with write_lock, factory() as db:
+        release_stale_inbound_calls(db, settings)
         if _open_call_count(db) >= settings.max_concurrent_calls:
             return "concurrency"
         if _outbound_calls_today(db, clock.utcnow()) >= settings.daily_request_cap:

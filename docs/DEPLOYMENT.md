@@ -21,6 +21,8 @@ The web service sets `numInstances: 1` and `healthCheckPath: /health`. The start
 alembic upgrade head && python -m app.seed && uvicorn app.main:app --host 0.0.0.0 --port $PORT --workers 1
 ```
 
+`requirements.txt` installs `uvicorn[standard]` and pins `websockets`. Plain `uvicorn` serves HTTP and has no WebSocket stack. ConversationRelay's upgrade is then rejected (`No supported WebSocket library detected`) and `GET /twilio/conversation-relay` is a 404, so the call row stays open.
+
 `alembic upgrade head` runs on every boot. Render's pre-deploy command is documented for paid web services, private services, and background workers ([pre-deploy command](https://render.com/docs/deploys#pre-deploy-command), retrieved 14 Dec 2026). The blueprint stays on `plan: free`, so migrations stay in the start command, which runs on the free plan and on a paid plan. After you move the service to an always-on plan, you can move `alembic upgrade head` to `preDeployCommand` so a failed migration does not replace the running process. Leave `python -m app.seed` in the start command. The seed upserts one active allowlisted test target per scenario from the environment.
 
 `GET /health` returns `{"status":"ok","version":"<app version>"}` and does not query the database. The current package version is `0.6.0`. Render treats any HTTP `2xx` or `3xx` within five seconds as healthy ([health checks](https://render.com/docs/health-checks), retrieved 14 Dec 2026). If migrations fail, the process never listens, and the deploy does not go live.
@@ -127,9 +129,9 @@ The process boots when these are unset so `/health` can pass. Voice webhooks the
 | `OUTBOUND_POLL_SECONDS` | `2` | `2` | Number 0.2–120. | How often the worker looks for a due job. |
 | `OUTBOUND_RING_TIMEOUT_SECONDS` | `20` | `20` | Integer 5–600. | Twilio ring timeout. Busy, no-answer, failed, and canceled arrive as status callbacks. |
 | `OUTBOUND_WORKER_ENABLED` | `true` | `true` | Boolean. | `false` leaves jobs pending. The loop does not start. |
-| `MAX_CALL_DURATION_SECONDS` | `180` | `180` | Integer 30–900. | Socket cap, and Twilio `time_limit` on target and callback creates. |
+| `MAX_CALL_DURATION_SECONDS` | `180` | `180` | Integer 30–900. | Socket cap, and Twilio `time_limit` on target and callback creates. An inbound row still open 60 seconds after this is treated as abandoned when the concurrent cap is checked. |
 | `DAILY_REQUEST_CAP` | `25` | `25` | Integer 1–10000. | New inbound calls, and outbound or callback dials, stop after today's count. |
-| `MAX_CONCURRENT_CALLS` | `1` | `1` | Integer 1–10. | Open calls across all three legs. |
+| `MAX_CONCURRENT_CALLS` | `1` | `1` | Integer 1–10. | Open calls across all three legs. A terminal inbound status, the Connect action, or the stale-row sweep above releases a slot. |
 | `CALLBACK_MAX_ATTEMPTS` | `2` | `2` | Integer 1–5. | Unanswered callbacks stop after this many dials. |
 | `CALLBACK_BACKOFF_SECONDS` | `60` | `60` | Integer 1–3600. | Attempt n waits this many seconds times `2^(n-1)`. |
 | `CALLBACK_MACHINE_DETECTION` | `DetectMessageEnd` | `DetectMessageEnd` | `DetectMessageEnd` or `Enable`. | `DetectMessageEnd` waits for the voicemail beep before Twilio fetches the `<Say>` script. |
@@ -170,7 +172,7 @@ Buy or choose the number in your own Twilio account. This repository does not pu
 1. Set `PUBLIC_BASE_URL` to the public `https` origin, with no path.
 2. Set `TWILIO_AUTH_TOKEN` to that account's auth token, and `TWILIO_ACCOUNT_SID` so a mismatched `AccountSid` is rejected.
 3. Phone Numbers → the number → Voice. "A call comes in": Webhook, HTTP POST, `{PUBLIC_BASE_URL}/twilio/voice/inbound`.
-4. Leave the number's status callback empty. Target calls set their own status callback to `{PUBLIC_BASE_URL}/twilio/voice/outbound/status`. Customer callbacks set `{PUBLIC_BASE_URL}/twilio/voice/callback/status`. Do not point the number's voice webhook at the callback URL.
+4. "Call status changes": Webhook, HTTP POST, `{PUBLIC_BASE_URL}/twilio/voice/inbound/action`. `completed`, `failed`, `busy`, `no-answer`, and `canceled` close the inbound row. `queued`, `initiated`, `ringing`, `answered`, and `in-progress` do not. Target calls set their own status callback to `{PUBLIC_BASE_URL}/twilio/voice/outbound/status`. Customer callbacks set `{PUBLIC_BASE_URL}/twilio/voice/callback/status`. Do not point the number's voice webhook at those URLs.
 5. Accept the ConversationRelay predictive and generative AI addendum on the account. The TwiML asks for Google TTS voice `en-US-Chirp3-HD-Aoede` and Deepgram transcription. If a live call fails with Twilio error 64106, compare that voice id with the current ConversationRelay voice list before changing it. That failure mode has not been seen on a live call from this repo.
 6. Voice geographic permissions: enable only the countries where the customer and the consenting test target will answer. A valid E.164 number in a disabled country is rejected by Twilio. Confirm this on the account. It has not been exercised live from this repo.
 7. Caller ID: outbound and callback legs present `TWILIO_PHONE_NUMBER`. Confirm the account is allowed to present that number.
@@ -181,12 +183,17 @@ Webhook paths the app serves:
 | Leg | Method and path |
 | --- | --- |
 | Customer answers | `POST /twilio/voice/inbound` |
+| Inbound Connect action and call status | `POST /twilio/voice/inbound/action` |
 | Customer ConversationRelay | `wss://<host>/twilio/conversation-relay` |
 | Target TwiML | `POST /twilio/voice/outbound` |
 | Target status | `POST /twilio/voice/outbound/status` |
 | Target ConversationRelay | `wss://<host>/twilio/conversation-relay/outbound` |
 | Callback TwiML | `POST /twilio/voice/callback` |
 | Callback status | `POST /twilio/voice/callback/status` |
+
+The inbound TwiML sets `<Connect action="{PUBLIC_BASE_URL}/twilio/voice/inbound/action" method="POST">`. Twilio POSTs that URL when the ConversationRelay session ends. `SessionStatus` is `ended` (the app sent `end`), `completed` (the caller hung up), or `failed` (the WebSocket never connected, or the session errored). A failed session often still has `CallStatus` `in-progress`. That request closes the inbound row so `MAX_CONCURRENT_CALLS` is released, and the response is `<Hangup/>`. The number's status callback uses the same path and the same signature check against `PUBLIC_BASE_URL`. An approved request stays approved. A request still `IN_PROGRESS` becomes `INCOMPLETE`.
+
+When any leg checks the concurrent cap, an inbound row with no `ended_at` whose start (or created time, if start was never stored) is older than `MAX_CALL_DURATION_SECONDS` plus 60 seconds is marked terminal and is not counted. That covers an action or status callback that never arrived.
 
 The target leg asks Twilio for `machine_detection=Enable` and hangs up when `AnsweredBy` starts with `machine` or is `fax`. The callback uses `CALLBACK_MACHINE_DETECTION` (`DetectMessageEnd` by default) and plays the script for a human, `unknown`, or `machine_end_*` result. `fax` counts as a failed attempt. Those `AnsweredBy` values were checked with fakes, not on a live answering machine or voicemail box.
 
@@ -214,7 +221,7 @@ Do this before a judge calls. Items that spend money or need your accounts are y
 1. Upgrade the web service off `plan: free` to an always-on instance. Free web services sleep after 15 minutes without inbound traffic, and spin-up takes about a minute, which is too slow for a voice webhook. The hackathon note calls this the Starter upgrade. The blueprint schema retrieved 14 Dec 2026 still lists a web plan id `starter` and also `0.5c-512mb`. The blueprint spec table from the same day lists `free` and then `0.5c-512mb`. Confirm the always-on plan in the Dashboard. Leave `numInstances` at 1 and `--workers 1`.
 2. Confirm the Postgres instance will still exist on 25 Jan 2027 01:00 UTC. A free database expires 30 days after creation. Upgrade it, or create it inside that window.
 3. Open `https://<PUBLIC_BASE_URL>/health`. Expect `{"status":"ok","version":"0.6.0"}` or a later version you deployed.
-4. Set `PUBLIC_BASE_URL` to that `https` origin. Set the Twilio voice webhook to `POST {PUBLIC_BASE_URL}/twilio/voice/inbound`. Leave the number's status callback empty.
+4. Set `PUBLIC_BASE_URL` to that `https` origin. Set the Twilio voice webhook to `POST {PUBLIC_BASE_URL}/twilio/voice/inbound`. Set the number's call status callback to `POST {PUBLIC_BASE_URL}/twilio/voice/inbound/action`.
 5. Set `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, and `TWILIO_PHONE_NUMBER`. Set `ANTHROPIC_API_KEY`. Confirm geo permissions for the countries you will call, and that the caller ID may be presented.
 6. Set `TEST_TARGET_PHONE` (and any per-scenario override) to a handset a consenting participant will answer. Run a deploy so `python -m app.seed` activates that number. Fictional 555-01xx values such as `+15555550100` are for local tests. They are not a desk that will answer.
 7. Set caps you can afford: `DAILY_REQUEST_CAP` (blueprint `25`), `MAX_CONCURRENT_CALLS` (blueprint `1`), `MAX_CALL_DURATION_SECONDS` (blueprint `180`), `CALLBACK_MAX_ATTEMPTS` (blueprint `2`).

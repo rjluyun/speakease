@@ -8,8 +8,8 @@ from fastapi.responses import Response
 from app.config import Settings
 from app.voice.llm import AnthropicIntake
 from app.voice.relay import Relay
-from app.voice.service import build_webhook_result
-from app.voice.twiml import INBOUND_PATH, RELAY_PATH
+from app.voice.service import build_inbound_action, build_webhook_result
+from app.voice.twiml import INBOUND_ACTION_PATH, INBOUND_PATH, RELAY_PATH
 
 router = APIRouter(tags=["voice"])
 
@@ -20,6 +20,27 @@ async def inbound_call(request: Request) -> Response:
     form = await request.form()
     params = {key: str(value) for key, value in form.multi_items()}
     result = build_webhook_result(
+        settings=settings,
+        factory=request.app.state.session_factory,
+        form=params,
+        signature=request.headers.get("X-Twilio-Signature", ""),
+        signature_settings=request.headers.get("X-Twilio-Webhooks-Signature-Settings"),
+        path=request.url.path,
+        query=request.url.query,
+        forwarded_proto=request.headers.get("x-forwarded-proto"),
+        forwarded_host=request.headers.get("x-forwarded-host"),
+        host=request.headers.get("host"),
+    )
+    return Response(content=result.body, status_code=result.status_code, media_type=result.media_type)
+
+
+@router.post(INBOUND_ACTION_PATH)
+async def inbound_action(request: Request) -> Response:
+    """Connect action and the inbound call status callback. Both are signed."""
+    settings: Settings = request.app.state.settings
+    form = await request.form()
+    params = {key: str(value) for key, value in form.multi_items()}
+    result = build_inbound_action(
         settings=settings,
         factory=request.app.state.session_factory,
         form=params,

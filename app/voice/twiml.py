@@ -1,7 +1,9 @@
 """TwiML for the inbound ConversationRelay leg.
 
 Attribute names match Twilio's ConversationRelay noun. The per-call token is a
-``<Parameter>`` value, never part of the WebSocket URL.
+``<Parameter>`` value, never part of the WebSocket URL. ``<Connect action>``
+is where Twilio reports that the relay session ended, including a socket that
+never connected.
 """
 
 from __future__ import annotations
@@ -10,6 +12,8 @@ from urllib.parse import urlparse
 from xml.sax.saxutils import quoteattr
 
 INBOUND_PATH = "/twilio/voice/inbound"
+# Connect action, and the number's call-status callback. Both release the cap.
+INBOUND_ACTION_PATH = "/twilio/voice/inbound/action"
 RELAY_PATH = "/twilio/conversation-relay"
 OUTBOUND_TWIML_PATH = "/twilio/voice/outbound"
 OUTBOUND_STATUS_PATH = "/twilio/voice/outbound/status"
@@ -29,6 +33,11 @@ DISCLOSURE = (
 _HINTS = "Margherita,Pepperoni,Veggie Supreme,appointment,reservation,availability"
 
 
+def inbound_action_url(public_base_url: str) -> str:
+    """Absolute URL Twilio requests when the inbound relay session ends."""
+    return f"{public_base_url.rstrip('/')}{INBOUND_ACTION_PATH}"
+
+
 def websocket_url(public_base_url: str) -> str:
     """Map the public origin to the ConversationRelay socket URL.
 
@@ -42,9 +51,11 @@ def websocket_url(public_base_url: str) -> str:
 
 def conversation_relay_twiml(*, public_base_url: str, token: str) -> str:
     url = websocket_url(public_base_url)
+    action = inbound_action_url(public_base_url)
     return (
         '<?xml version="1.0" encoding="UTF-8"?>'
-        "<Response><Connect>"
+        "<Response>"
+        f"<Connect action={quoteattr(action)} method=\"POST\">"
         "<ConversationRelay "
         f"url={quoteattr(url)} "
         f"welcomeGreeting={quoteattr(DISCLOSURE)} "

@@ -8,6 +8,7 @@ import logging
 import threading
 import time
 from dataclasses import dataclass
+from datetime import timedelta
 from decimal import Decimal
 from urllib.parse import parse_qs, urlsplit
 
@@ -17,6 +18,7 @@ from sqlalchemy import func, select
 from starlette.websockets import WebSocketDisconnect
 from twilio.request_validator import RequestValidator
 
+from app import clock
 from app.db import Base
 from app.enums import CallType, JobStatus, JobType, Outcome, RequestStatus, ScenarioType
 from app.jobs import enqueue_job
@@ -26,6 +28,7 @@ from app.models import BackgroundJob, CallTransaction, ServiceRequest, Target
 from app.scenarios import registry
 from app.seed import seed_test_targets
 from app.voice.outbound_service import process_next_outbound, recover_interrupted_outbound
+from app.voice.service import STALE_INBOUND_MARGIN_SECONDS
 from app.voice.security import OUTBOUND_TOKEN_PURPOSE, issue_call_token, verify_call_token
 from app.voice.twiml import OUTBOUND_RELAY_PATH, OUTBOUND_STATUS_PATH, OUTBOUND_TWIML_PATH
 from app.worker import OutboundWorker
@@ -836,6 +839,44 @@ def test_concurrency_and_daily_caps_wait_without_dialing(outbound) -> None:
     assert process_next_outbound(app.state.settings, app.state.session_factory, dialer) == "daily_cap"
     assert dialer.calls == []
     assert _load_request(request_id).request_status == RequestStatus.AUTHORIZED
+
+
+def test_stale_inbound_row_does_not_block_the_outbound_cap(outbound) -> None:
+    _client, dialer, _model = outbound
+    settings = app.state.settings
+    settings.max_concurrent_calls = 1
+    request_id, _payload = _store_request(CONFIRMED_CASES[0])
+    started = clock.utcnow() - timedelta(
+        seconds=settings.max_call_duration_seconds + STALE_INBOUND_MARGIN_SECONDS + 30
+    )
+    with app.state.session_factory() as db:
+        holder = ServiceRequest(
+            customer_phone=CUSTOMER,
+            scenario_type=ScenarioType.FOOD_ORDER,
+            request_status=RequestStatus.IN_PROGRESS,
+        )
+        db.add(holder)
+        db.flush()
+        db.add(
+            CallTransaction(
+                request_id=holder.request_id,
+                twilio_call_sid="CA" + f"{70:032x}",
+                call_type=CallType.CUSTOMER_INBOUND,
+                call_status="in-progress",
+                started_at=started,
+            )
+        )
+        db.commit()
+        holder_id = holder.request_id
+    assert process_next_outbound(settings, app.state.session_factory, dialer) == "dialed"
+    with app.state.session_factory() as db:
+        old = db.scalar(select(CallTransaction).where(CallTransaction.twilio_call_sid == "CA" + f"{70:032x}"))
+        assert old is not None
+        assert old.ended_at is not None
+        abandoned = db.get(ServiceRequest, holder_id)
+        assert abandoned is not None
+        assert abandoned.request_status == RequestStatus.INCOMPLETE
+    assert _load_request(request_id).request_status == RequestStatus.CALLING_TARGET
 
 
 def test_voicemail_does_not_open_the_relay(outbound) -> None:

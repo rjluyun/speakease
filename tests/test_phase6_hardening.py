@@ -17,6 +17,7 @@ from app.voice.outbound_turn import decide_outbound_turn
 from app.voice.twiml import (
     CALLBACK_STATUS_PATH,
     CALLBACK_TWIML_PATH,
+    INBOUND_ACTION_PATH,
     INBOUND_PATH,
     OUTBOUND_STATUS_PATH,
     OUTBOUND_TWIML_PATH,
@@ -46,6 +47,7 @@ def test_every_twilio_webhook_requires_the_public_signature() -> None:
     }
     paths = (
         INBOUND_PATH,
+        INBOUND_ACTION_PATH,
         OUTBOUND_TWIML_PATH,
         OUTBOUND_STATUS_PATH,
         CALLBACK_TWIML_PATH,

@@ -16,7 +16,7 @@ from app.voice.security import (
     reconstruct_public_url,
     verify_call_token,
 )
-from app.voice.twiml import conversation_relay_twiml
+from app.voice.twiml import INBOUND_ACTION_PATH, conversation_relay_twiml
 
 SECRET = "test-auth-token"
 SID = "CA" + "ab" * 16
@@ -95,6 +95,9 @@ def test_twiml_puts_the_token_in_a_parameter_not_the_url() -> None:
     assert url == "wss://speakease.example.com/twilio/conversation-relay"
     assert token not in url
     assert "?" not in url
+    action = "https://speakease.example.com" + INBOUND_ACTION_PATH
+    assert f'action="{action}"' in xml
+    assert 'method="POST"' in xml
     assert f'name="callToken" value="{token}"' in xml
     assert "AI research prototype" in xml
     assert "simulated test call" in xml
