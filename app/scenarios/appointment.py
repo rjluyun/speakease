@@ -26,8 +26,10 @@ from app.scenarios.registry import Scenario, registry
 _SCENARIO = ScenarioType.APPOINTMENT_BOOKING
 INTAKE_PROMPT = (
     "Collect a fictional name, a consultation type of GENERAL_CHECKUP, DENTAL, VISION, "
-    "or PHYSIOTHERAPY, and a timezone-aware window start and end. Refuse symptoms, "
-    "diagnoses, history, insurance, and ID numbers."
+    "or PHYSIOTHERAPY, and one day and time. No timezone is required. Dubai time is "
+    "assumed when they omit one. Dubai, GST, and UAE time are Dubai time. An end time "
+    "is optional. Copy the caller's time words into window_start. Do not invent a "
+    "calendar date. Refuse symptoms, diagnoses, history, insurance, and ID numbers."
 )
 OUTBOUND_PROMPT = (
     "State the fictional name, consultation type, and approved window. Ask for one "

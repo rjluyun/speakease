@@ -230,7 +230,7 @@ Job claiming on SQLite uses one atomic update so two connections cannot take the
 - Webhooks check `X-Twilio-Signature` against the reconstructed public URL, including the query string.
 - ConversationRelay `callToken` values are HMAC-bound to one CallSid and one leg, expire, and are single-use. The nonce is stored on the call row.
 - The kill switch blocks a new authorization and both dials.
-- `DAILY_REQUEST_CAP`, `MAX_CONCURRENT_CALLS`, `MAX_CALL_DURATION_SECONDS`, `ANTHROPIC_MAX_TOKENS`, `ANTHROPIC_TIMEOUT_SECONDS`, and `CALLBACK_MAX_ATTEMPTS` bound cost. The model client does not retry.
+- `DAILY_REQUEST_CAP`, `MAX_CONCURRENT_CALLS`, `MAX_CALL_DURATION_SECONDS`, `ANTHROPIC_MAX_TOKENS`, `ANTHROPIC_TIMEOUT_SECONDS`, and `CALLBACK_MAX_ATTEMPTS` bound cost. The model client does not retry. A configured `ANTHROPIC_MAX_TOKENS` below 320 is raised to 320 on the API call so a short cap cannot cut off intake.
 - Outbound dials only an active `is_test_target` row whose type matches the scenario.
 - `/admin` is read-only. Login needs `ADMIN_PASSWORD_HASH` (PBKDF2-HMAC-SHA256, at least 100000 iterations) and `ADMIN_SESSION_SECRET`. The cookie is signed, `HttpOnly`, and `SameSite=Lax`, with `Path=/admin`. Failed logins are limited per client. `TRUSTED_PROXY_HOPS=1` on Render uses the rightmost `X-Forwarded-For` hop. `0` uses the socket address and ignores that header.
 - Logs mask phone numbers and redact `sk-ant-` and bearer tokens. The admin page masks numbers and does not render transcripts, call SIDs, or the password hash.

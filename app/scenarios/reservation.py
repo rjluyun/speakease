@@ -24,8 +24,11 @@ from app.scenarios.registry import Scenario, registry
 
 _SCENARIO = ScenarioType.RESTAURANT_RESERVATION
 INTAKE_PROMPT = (
-    "Collect a fictional name, a party size from 1 to 12, and a timezone-aware window "
-    "start and end. Seating and a dietary note are optional. Refuse deposits."
+    "Collect a fictional name, a party size from 1 to 12, and one day and time. "
+    "No timezone is required. Dubai time is assumed when they omit one. "
+    "Dubai, GST, and UAE time are Dubai time. An end time is optional. "
+    "Copy the caller's time words into window_start. Do not invent a calendar date. "
+    "Seating and a dietary note are optional. Refuse deposits."
 )
 OUTBOUND_PROMPT = (
     "State the fictional name, party size, and approved window. Ask for a slot inside "
