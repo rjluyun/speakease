@@ -33,6 +33,7 @@ from app.voice.outbound_service import (
 )
 from app.voice.service import claim_relay_nonce
 from app.voice.outbound_turn import (
+    awaits_confirmation,
     decide_outbound_turn,
     missing_outcome_fields,
     opening_speech,
@@ -185,6 +186,10 @@ class OutboundRelay:
         await asyncio.to_thread(mark_relay_started, self.factory, call_sid)
         scenario = registry.get(context.scenario)
         opening = opening_speech(scenario, context.payload, context.budget)
+        # The opening for a reservation or appointment is the confirmation
+        # prompt. A plain yes on the next turn can accept the approved time.
+        if awaits_confirmation(opening):
+            session.awaiting_confirmation = True
         # Arm before the watcher starts. The greeting and the summary play
         # one after the other; silence begins only after both have had time
         # to finish. speak() does not arm again, or the hold would double.

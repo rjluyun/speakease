@@ -148,9 +148,9 @@ CONFIRMED = [
             "window_end": WINDOW["window_end"],
         },
         None,
-        "Yes, that is confirmed for 3:00 PM.",
+        "Yes, that is confirmed for 7 PM.",
         {"confirmed_start": "2026-06-15T15:00:00+00:00", "consultation_type": "GENERAL_CHECKUP"},
-        ("appointment was confirmed", "2026-06-15 15:00 UTC"),
+        ("appointment was confirmed", "7 PM Dubai time"),
     ),
     (
         ScenarioType.RESTAURANT_RESERVATION,
@@ -161,9 +161,9 @@ CONFIRMED = [
             "window_end": WINDOW["window_end"],
         },
         None,
-        "Yes, that is confirmed for 4 people at 3:00 PM.",
+        "Yes, that is confirmed for 4 people at 7 PM.",
         {"confirmed_start": "2026-06-15T15:00:00+00:00", "party_size": 4},
-        ("party of 4", "2026-06-15 15:00 UTC"),
+        ("party of 4", "7 PM Dubai time"),
     ),
     (
         ScenarioType.ITEM_AVAILABILITY,
@@ -479,7 +479,7 @@ def test_callback_scripts_report_only_the_stored_outcome() -> None:
 
     for scenario, snippets in (
         (ScenarioType.SUPPORT_INQUIRY, ("verified answer", "AB12cd")),
-        (ScenarioType.APPOINTMENT_BOOKING, ("appointment was confirmed", "15:00 UTC")),
+        (ScenarioType.APPOINTMENT_BOOKING, ("appointment was confirmed", "7 PM Dubai time")),
         (ScenarioType.RESTAURANT_RESERVATION, ("party of 4",)),
         (ScenarioType.ITEM_AVAILABILITY, ("in stock", "hold was confirmed")),
     ):

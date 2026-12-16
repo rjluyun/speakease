@@ -6,10 +6,11 @@ are shared so every callback reports the stored outcome and never invents one.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime
 from decimal import Decimal, InvalidOperation
 
 from app.enums import Outcome
+from app.voice.when import spoken_dubai_moment
 
 _MAX_FRAGMENT = 240
 
@@ -49,7 +50,7 @@ def time_phrase(value: object) -> str | None:
         return None
     if moment.tzinfo is None or moment.utcoffset() is None:
         return None
-    return moment.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    return spoken_dubai_moment(moment)
 
 
 def _detail_map(details: dict | None) -> dict:

@@ -67,6 +67,9 @@ _DUBAI_ZONE = re.compile(
     re.IGNORECASE,
 )
 _UTC_ZONE = re.compile(r"\b(?:utc|gmt)\b", re.IGNORECASE)
+# 13:00 through 23:59, and 00:00 through 00:59. 1:00 through 12:59 stay on the
+# 12-hour clock so "7:30" is still evening unless the speaker says AM.
+_CLOCK_24 = re.compile(r"(?<!\d)(?P<hour>2[0-3]|1[3-9]|00):(?P<minute>[0-5]\d)(?!\d)")
 _HOUR = (
     r"1[0-2]|0?[1-9]|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve"
 )
@@ -166,6 +169,61 @@ def parse_caller_window(
     return start, end
 
 
+def spoken_dubai_moment(moment: datetime) -> str:
+    """One clock in Dubai time, for example ``7 PM Dubai time on Monday 15 June``."""
+    local = dubai_now(moment)
+    return f"{_clock_words(local, meridiem=True)} Dubai time on {_day_words(local)}"
+
+
+def spoken_request_time(preferred: object, window_start: object) -> str:
+    """Speak ``preferred`` when it is a real time, otherwise ``window_start``."""
+    moment = _coerce_aware(preferred)
+    if moment is None:
+        moment = _coerce_aware(window_start)
+    if moment is None:
+        return "the approved time"
+    return spoken_dubai_moment(moment)
+
+
+def spoken_clocks(text: str) -> tuple[str, tuple[tuple[int, int], ...]]:
+    """Zone and 24-hour clocks in that zone.
+
+    ``zone`` is ``dubai``, ``utc``, or ``reject``, using the same rules as
+    :func:`zone_choice`. Clocks are empty when the words are not a time. A
+    rejected zone can still list clocks so the caller knows a time was named.
+    """
+    part = _daypart(text)
+    clocks: list[tuple[int, int]] = []
+    for _start, _end, clock in _clocks(text):
+        resolved = _resolve_single(clock, part)
+        if resolved is not None:
+            clocks.append(resolved)
+    return zone_choice(text), tuple(clocks)
+
+
+def place_clock_in_window(
+    hour: int,
+    minute: int,
+    start: datetime,
+    end: datetime,
+    zone: timezone | ZoneInfo,
+) -> datetime | None:
+    """Return this local clock on a day the window covers, or None when it falls outside."""
+    if hour < 0 or hour > 23 or minute < 0 or minute > 59:
+        return None
+    day = start.astimezone(zone).date()
+    last = end.astimezone(zone).date()
+    start_utc = start.astimezone(timezone.utc)
+    end_utc = end.astimezone(timezone.utc)
+    while day <= last:
+        candidate = datetime(day.year, day.month, day.day, hour, minute, tzinfo=zone)
+        candidate_utc = candidate.astimezone(timezone.utc)
+        if start_utc <= candidate_utc <= end_utc:
+            return candidate
+        day += timedelta(days=1)
+    return None
+
+
 def spoken_dubai_window(start: datetime, end: datetime) -> str:
     """Read a window back in Dubai time, for example ``Friday 18 December, 7 to 9 PM Dubai time``."""
     left = dubai_now(start)
@@ -220,7 +278,14 @@ def _explicit_party(number: int, text: str) -> bool:
 
 def _clocks(text: str) -> list[tuple[int, int, tuple[int, int, str | None]]]:
     found: list[tuple[int, int, tuple[int, int, str | None]]] = []
+    occupied: list[tuple[int, int]] = []
+    for match in _CLOCK_24.finditer(text):
+        hour12, minute, meridiem = _as_12(int(match.group("hour")), int(match.group("minute")))
+        found.append((match.start(), match.end(), (hour12, minute, meridiem)))
+        occupied.append((match.start(), match.end()))
     for match in _CLOCK.finditer(text):
+        if any(match.start() < end and match.end() > start for start, end in occupied):
+            continue
         hour = _hour_value(match.group("hour"))
         if hour is None:
             continue
@@ -228,10 +293,40 @@ def _clocks(text: str) -> list[tuple[int, int, tuple[int, int, str | None]]]:
         if minute is None:
             continue
         meridiem = _meridiem(match.group("meridiem"))
-        if not _time_context(text, match.start(), match.end(), meridiem is not None or match.group("minute") or match.group("minute_word")):
+        if not _time_context(
+            text,
+            match.start(),
+            match.end(),
+            meridiem is not None or match.group("minute") is not None or match.group("minute_word") is not None,
+        ):
             continue
         found.append((match.start(), match.end(), (hour, minute, meridiem)))
+    found.sort(key=lambda item: item[0])
     return found
+
+
+def _as_12(hour24: int, minute: int) -> tuple[int, int, str]:
+    """Map a 24-hour clock onto the 12-hour triple the range resolver already uses."""
+    meridiem = "am" if hour24 < 12 else "pm"
+    return hour24 % 12 or 12, minute, meridiem
+
+
+def _coerce_aware(value: object) -> datetime | None:
+    if isinstance(value, datetime):
+        moment = value
+    elif isinstance(value, str) and value.strip():
+        text = value.strip()
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        try:
+            moment = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+    else:
+        return None
+    if moment.tzinfo is None or moment.utcoffset() is None:
+        return None
+    return moment
 
 
 def _time_context(text: str, start: int, end: int, explicit: bool) -> bool:

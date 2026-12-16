@@ -8,7 +8,7 @@ import logging
 import threading
 import time
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from decimal import Decimal
 from urllib.parse import parse_qs, urlsplit
 
@@ -115,7 +115,7 @@ CONFIRMED_CASES = [
             "window_end": WINDOW["window_end"],
         },
         None,
-        "Yes, that is confirmed for 3:00 PM.",
+        "Yes, that is confirmed for 7 PM.",
         {
             "confirmed_start": "2026-06-15T15:00:00+00:00",
             "consultation_type": "GENERAL_CHECKUP",
@@ -133,7 +133,7 @@ CONFIRMED_CASES = [
             "window_end": WINDOW["window_end"],
         },
         None,
-        "Yes, that is confirmed for 4 people at 3:00 PM.",
+        "Yes, that is confirmed for 4 people at 7 PM.",
         {"confirmed_start": "2026-06-15T15:00:00+00:00", "party_size": 4},
         "4",
         "party_size",
@@ -419,6 +419,10 @@ def test_explicit_confirmation_within_bounds(outbound, case: ConfirmedCase) -> N
         assert "approved test" in opening
         assert case.snippet in opening
         assert PHONE not in opening
+        if case.scenario in {ScenarioType.APPOINTMENT_BOOKING, ScenarioType.RESTAURANT_RESERVATION}:
+            assert "Dubai time" in opening
+            assert "UTC" not in opening
+            assert "Say yes if you confirm this test request." in opening
         if case.scenario == ScenarioType.FOOD_ORDER:
             _prompt(ws, "What name is on the request?")
             follow = _speech(_collect(ws))
@@ -573,7 +577,7 @@ def test_slot_outside_the_approved_window_is_rejected(outbound) -> None:
     with client.websocket_connect(OUTBOUND_RELAY_PATH) as ws:
         _setup(ws, call_sid, _token(opened.text))
         _collect(ws)
-        _prompt(ws, "Yes, that is confirmed for 9:00 PM.")
+        _prompt(ws, "Yes, that is confirmed for 3:00 PM.")
         _collect(ws, until="end")
     request = _load_request(request_id)
     assert request.outcome == Outcome.UNSUCCESSFUL
@@ -589,7 +593,7 @@ def test_slot_outside_the_approved_window_is_rejected(outbound) -> None:
     with client.websocket_connect(OUTBOUND_RELAY_PATH) as ws:
         _setup(ws, reservation_sid, _token(reservation_open.text))
         _collect(ws)
-        _prompt(ws, "Yes, that is confirmed for 4 people at 9:00 PM.")
+        _prompt(ws, "Yes, that is confirmed for 4 people at 3:00 PM.")
         _collect(ws, until="end")
     finished = _load_request(reservation_id)
     assert finished.outcome == Outcome.UNSUCCESSFUL
@@ -1214,6 +1218,18 @@ def _play(outbound, case: ConfirmedCase, prompts: list[str]):
             if not last:
                 assert _load_request(request_id).outcome is None
     return payload, heard, _load_request(request_id)
+
+
+@pytest.mark.parametrize("case", [CONFIRMED_CASES[2], CONFIRMED_CASES[3]], ids=["appointment", "reservation"])
+def test_plain_yes_after_opening_confirms_the_approved_dubai_time(outbound, case: ConfirmedCase) -> None:
+    """The opening is the confirmation prompt, so a plain yes accepts the approved time."""
+    _payload, heard, request = _play(outbound, case, ["Yes"])
+    assert heard[0]
+    assert "recorded that confirmation" in heard[0]
+    assert request.outcome == Outcome.CONFIRMED
+    assert request.failure_reason is None
+    confirmed = datetime.fromisoformat(request.outcome_details["confirmed_start"])
+    assert confirmed == datetime.fromisoformat(case.payload["window_start"])
 
 
 def test_target_yes_after_details_confirms_the_food_order(outbound) -> None:

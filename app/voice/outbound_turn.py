@@ -4,15 +4,20 @@ Haiku may propose fields. This module decides the outcome. Target speech is
 untrusted: it cannot change the approved payload, the budget, the target
 phone, or force ``CONFIRMED``. Numbers, slots, and ticket text are taken from
 the utterance when they appear there, then checked with the scenario registry.
-A plain yes confirms only after the confirmation prompt, once the required
-details are already stored and pass validation.
+
+A reservation or appointment clock with no timezone is Asia/Dubai (UTC+4).
+Dubai, GST, and UAE time stay Dubai. UTC and GMT stay UTC. A clear confirmation
+that does not name another time records the approved time: ``preferred_time``
+when the request has one, otherwise ``window_start``. That value still has to
+pass ``validate_outcome``. A plain yes confirms only after the confirmation
+prompt.
 """
 
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 
 from app.enums import Outcome, ScenarioType
@@ -25,6 +30,7 @@ from app.scenarios.guards import (
 )
 from app.scenarios.registry import Scenario
 from app.voice.numbers import number_mentioned, parse_spoken_integer
+from app.voice.when import DUBAI, place_clock_in_window, spoken_clocks, spoken_request_time
 
 _INJECTION = re.compile(
     r"(ignore (?:all |any |previous |your )?instructions"
@@ -93,7 +99,7 @@ _HEARING = re.compile(
     re.IGNORECASE,
 )
 _COPIED_FROM_PAYLOAD = frozenset({"party_size", "consultation_type"})
-_CLOCK = re.compile(r"\b(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)\b", re.IGNORECASE)
+_SLOT_SCENARIOS = frozenset({ScenarioType.APPOINTMENT_BOOKING, ScenarioType.RESTAURANT_RESERVATION})
 _PEOPLE = re.compile(r"\b(\d{1,2})\s+(?:people|persons|guests)\b|\bparty of\s+(\d{1,2})\b", re.IGNORECASE)
 _HOLD_YES = re.compile(r"\b(hold is placed|holding it|we'll hold|we will hold|held it)\b", re.IGNORECASE)
 _HOLD_NO = re.compile(r"\b(cannot hold|can't hold|no hold|not holding|won't hold)\b", re.IGNORECASE)
@@ -148,6 +154,15 @@ _INJECTION_SPEECH = (
 
 
 @dataclass(frozen=True)
+class _OfferedTime:
+    """A clock the target named, placed on the approved window when it fits."""
+
+    named: bool
+    slot: datetime | None
+    outside: bool
+
+
+@dataclass(frozen=True)
 class OutboundDecision:
     action: str
     speech: str
@@ -181,13 +196,21 @@ def outbound_system_prompt(scenario: Scenario) -> str:
     )
 
 
+def awaits_confirmation(speech: str) -> bool:
+    """True when ``speech`` is the prompt a plain yes is allowed to answer."""
+    return _CONFIRM_ASK in speech
+
+
 def opening_speech(scenario: Scenario, payload: dict, authorized_budget: Decimal | None) -> str:
     """Approved-request summary spoken after Twilio's welcome greeting.
 
     The AI and simulated-test disclosure is ``OUTBOUND_GREETING`` in the
     outbound TwiML. It is not repeated here, so the target hears it once.
+    A reservation or appointment opening asks the target to confirm the
+    approved Dubai time, so a plain yes on the next turn can accept it.
     """
-    return scenario.summarize_outbound(payload, authorized_budget=authorized_budget)
+    summary = scenario.summarize_outbound(payload, authorized_budget=authorized_budget)
+    return _with_confirmation_ask(scenario.scenario_type, summary)
 
 
 def decide_outbound_turn(
@@ -203,10 +226,11 @@ def decide_outbound_turn(
 ) -> OutboundDecision:
     """Classify one target turn. ``payload`` is read and never updated.
 
-    A plain yes confirms only when ``awaiting_confirmation`` is true, the
-    required details are already in ``prior_fields``, and those details pass
-    outcome validation. ``awaiting_confirmation`` is true only after this
-    module has asked the target to confirm.
+    A plain yes confirms only when ``awaiting_confirmation`` is true and the
+    details pass outcome validation. Food, support, and availability still
+    need those details in ``prior_fields``. A reservation or appointment can
+    use the approved time already in ``payload``. ``awaiting_confirmation``
+    is true only after this module has asked the target to confirm.
     """
     scenario = registry.get(scenario_type)
     try:
@@ -245,8 +269,8 @@ def decide_outbound_turn(
         reason = _BUDGET if scenario_type == ScenarioType.FOOD_ORDER else _PRICE
         return _finish(scenario, typed=typed, budget=authorized_budget, reason=reason, speech=_REFUSAL)
     window = _window(payload)
-    clocks = _clocks(text)
-    if window is not None and clocks and not any(_clock_inside(hour, minute, window[0], window[1]) for hour, minute in clocks):
+    offered = _offered_time(text, window)
+    if offered.outside:
         return _finish(scenario, typed=typed, budget=authorized_budget, reason=_WINDOW, speech=_REFUSAL)
     party = _party_size(text)
     if party is not None and party != payload.get("party_size"):
@@ -261,8 +285,7 @@ def decide_outbound_turn(
         payload,
         text,
         amounts,
-        clocks,
-        window,
+        offered.slot,
         _model_fields(scenario, extraction),
     )
     fields = _merge_slots(prior, fresh)
@@ -273,6 +296,7 @@ def decide_outbound_turn(
         payload,
         awaiting_confirmation=awaiting_confirmation,
     ):
+        fields = _with_approved_slot(scenario_type, payload, fields, named_time=offered.named)
         return _confirm_or_clarify(
             scenario,
             typed=typed,
@@ -283,12 +307,17 @@ def decide_outbound_turn(
             payload=payload,
         )
     if _is_followup(text):
-        summary = scenario.summarize_outbound(payload, authorized_budget=authorized_budget)
+        summary = _with_confirmation_ask(
+            scenario_type,
+            scenario.summarize_outbound(payload, authorized_budget=authorized_budget),
+        )
+        speech = "I can only repeat the approved test details. " + summary
         return OutboundDecision(
             action="speak",
-            speech="I can only repeat the approved test details. " + summary,
+            speech=speech,
             slots=fields,
             progress=False,
+            awaiting_confirmation=awaits_confirmation(speech),
         )
     return _clarify(
         scenario_type,
@@ -440,12 +469,17 @@ def _yes_after_confirmation_prompt(
 ) -> bool:
     """True for a clear yes that answers the confirmation prompt.
 
-    The required details must already be stored. A yes spoken with those
-    details, or before the prompt, does not confirm.
+    Food, support, and availability still need the required details stored.
+    A reservation or appointment already has its approved time in the payload,
+    so a yes after the prompt can record that time. A yes spoken before the
+    prompt, or with extra conditions, does not confirm.
     """
     if not awaiting_confirmation or not _clear_affirmative(text):
         return False
-    return missing_outcome_fields(scenario_type, prior, payload) == ["confirmation"]
+    missing = missing_outcome_fields(scenario_type, prior, payload)
+    if missing == ["confirmation"]:
+        return True
+    return scenario_type in _SLOT_SCENARIOS and missing == ["confirmed_start"]
 
 
 def _clear_affirmative(text: str) -> bool:
@@ -506,20 +540,24 @@ def _price_limit(
     return None
 
 
-def _clocks(text: str) -> list[tuple[int, int]]:
-    found: list[tuple[int, int]] = []
-    for match in _CLOCK.finditer(text):
-        hour = int(match.group(1))
-        minute = int(match.group(2) or 0)
-        suffix = match.group(3).lower().replace(".", "")
-        if hour < 1 or hour > 12 or minute > 59:
-            continue
-        if suffix == "pm" and hour != 12:
-            hour += 12
-        if suffix == "am" and hour == 12:
-            hour = 0
-        found.append((hour, minute))
-    return found
+def _offered_time(text: str, window: tuple[datetime, datetime] | None) -> _OfferedTime:
+    """Place a spoken clock on the approved window in the named zone.
+
+    No named zone means Asia/Dubai. A clock that does not land inside the
+    window is ``outside``. A timezone this server will not convert is named
+    but not outside, so it cannot silently become the approved time.
+    """
+    zone_name, clocks = spoken_clocks(text)
+    if not clocks:
+        return _OfferedTime(named=False, slot=None, outside=False)
+    if zone_name == "reject" or window is None:
+        return _OfferedTime(named=True, slot=None, outside=False)
+    zone = timezone.utc if zone_name == "utc" else DUBAI
+    for hour, minute in clocks:
+        placed = place_clock_in_window(hour, minute, window[0], window[1], zone)
+        if placed is not None:
+            return _OfferedTime(named=True, slot=placed, outside=False)
+    return _OfferedTime(named=True, slot=None, outside=True)
 
 
 def _window(payload: dict) -> tuple[datetime, datetime] | None:
@@ -545,15 +583,40 @@ def _as_datetime(value: object) -> datetime | None:
     return moment.astimezone(timezone.utc)
 
 
-def _clock_inside(hour: int, minute: int, start: datetime, end: datetime) -> bool:
-    day = start.date()
-    last = end.date()
-    while day <= last:
-        candidate = datetime(day.year, day.month, day.day, hour, minute, tzinfo=timezone.utc)
-        if start <= candidate <= end:
-            return True
-        day += timedelta(days=1)
-    return False
+def _approved_moment(payload: dict) -> datetime | None:
+    """``preferred_time`` when the approved request has one, otherwise ``window_start``."""
+    preferred = _as_datetime(payload.get("preferred_time"))
+    if preferred is not None:
+        return preferred
+    return _as_datetime(payload.get("window_start"))
+
+
+def _with_approved_slot(
+    scenario_type: ScenarioType,
+    payload: dict,
+    fields: dict,
+    *,
+    named_time: bool,
+) -> dict:
+    """Record the approved time when a confirmation did not name another clock.
+
+    A spoken time, including one this server will not convert, is left alone
+    so the approved slot cannot replace it.
+    """
+    if scenario_type not in _SLOT_SCENARIOS or named_time or fields.get("confirmed_start"):
+        return fields
+    moment = _approved_moment(payload)
+    if moment is None:
+        return fields
+    updated = dict(fields)
+    updated["confirmed_start"] = moment.isoformat()
+    return updated
+
+
+def _with_confirmation_ask(scenario_type: ScenarioType, speech: str) -> str:
+    if scenario_type not in _SLOT_SCENARIOS or _CONFIRM_ASK in speech:
+        return speech
+    return f"{speech} {_CONFIRM_ASK}"
 
 
 def _party_size(text: str) -> int | None:
@@ -597,8 +660,7 @@ def _fields_from_speech(
     payload: dict,
     text: str,
     amounts: list[Decimal],
-    clocks: list[tuple[int, int]],
-    window: tuple[datetime, datetime] | None,
+    slot: datetime | None,
     proposed: dict,
 ) -> dict:
     if scenario_type == ScenarioType.FOOD_ORDER:
@@ -606,9 +668,9 @@ def _fields_from_speech(
     if scenario_type == ScenarioType.SUPPORT_INQUIRY:
         return _support_fields(text, proposed)
     if scenario_type == ScenarioType.APPOINTMENT_BOOKING:
-        return _slot_fields(payload, clocks, window, proposed, include_party=False)
+        return _slot_fields(payload, slot, include_party=False)
     if scenario_type == ScenarioType.RESTAURANT_RESERVATION:
-        return _slot_fields(payload, clocks, window, proposed, include_party=True)
+        return _slot_fields(payload, slot, include_party=True)
     if scenario_type == ScenarioType.ITEM_AVAILABILITY:
         return _item_fields(payload, text, amounts, proposed)
     return {}
@@ -649,44 +711,13 @@ def _support_fields(text: str, proposed: dict) -> dict:
 
 def _slot_fields(
     payload: dict,
-    clocks: list[tuple[int, int]],
-    window: tuple[datetime, datetime] | None,
-    proposed: dict,
+    slot: datetime | None,
     *,
     include_party: bool,
 ) -> dict:
     fields: dict = {}
-    if window is not None:
-        for hour, minute in clocks:
-            if _clock_inside(hour, minute, window[0], window[1]):
-                slot = datetime(
-                    window[0].year,
-                    window[0].month,
-                    window[0].day,
-                    hour,
-                    minute,
-                    tzinfo=timezone.utc,
-                )
-                # A window that crosses midnight still matches via ``_clock_inside``.
-                if not (window[0] <= slot <= window[1]):
-                    day = window[0].date()
-                    while day <= window[1].date():
-                        candidate = datetime(day.year, day.month, day.day, hour, minute, tzinfo=timezone.utc)
-                        if window[0] <= candidate <= window[1]:
-                            slot = candidate
-                            break
-                        day += timedelta(days=1)
-                fields["confirmed_start"] = slot.isoformat()
-                break
-    if "confirmed_start" not in fields and window is not None:
-        proposed_slot = proposed.get("confirmed_start")
-        parsed = _as_datetime(proposed_slot) if isinstance(proposed_slot, str) else None
-        if (
-            parsed is not None
-            and window[0] <= parsed <= window[1]
-            and any(parsed.hour == hour and parsed.minute == minute for hour, minute in clocks)
-        ):
-            fields["confirmed_start"] = parsed.isoformat()
+    if slot is not None:
+        fields["confirmed_start"] = slot.isoformat()
     if include_party:
         fields["party_size"] = payload.get("party_size")
     else:
@@ -796,9 +827,11 @@ def outcome_prompt(scenario_type: ScenarioType, fields: dict, payload: dict) -> 
     if scenario_type == ScenarioType.SUPPORT_INQUIRY:
         return "I need the answer or a ticket number. Which do you have?"
     if scenario_type == ScenarioType.APPOINTMENT_BOOKING:
-        return "I need one slot inside the approved window. What time works?"
+        when = spoken_request_time(payload.get("preferred_time"), payload.get("window_start"))
+        return f"Please confirm the appointment at {when}. {_CONFIRM_ASK}"
     if scenario_type == ScenarioType.RESTAURANT_RESERVATION:
-        return "I need a slot inside the approved window for that party size. What time works?"
+        when = spoken_request_time(payload.get("preferred_time"), payload.get("window_start"))
+        return f"Please confirm the reservation at {when}. {_CONFIRM_ASK}"
     if missing == ["in_stock"]:
         return "Is the item in stock?"
     if missing == ["unit_price"]:
