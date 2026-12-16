@@ -1188,6 +1188,100 @@ def test_outbound_keeps_a_total_and_does_not_treat_no_problem_as_a_refusal(outbo
     assert request.outcome_details["eta_minutes"] == 20
 
 
+def _play(outbound, case: ConfirmedCase, prompts: list[str]):
+    """Drive a target call. The last prompt is expected to end it."""
+    client, dialer, model = outbound
+    request_id, payload = _store_request(case)
+    _dial(dialer)
+    call_sid = "CA" + f"{1:032x}"
+    opened = _post_twiml(client, _answered_form(call_sid))
+    assert opened.status_code == 200
+    for _turn in prompts:
+        model.scripts.append(_reply({}, intent="unclear", explicit=False))
+    heard: list[str] = []
+    with client.websocket_connect(OUTBOUND_RELAY_PATH) as ws:
+        _setup(ws, call_sid, _token(opened.text))
+        opening = _speech(_collect(ws))
+        assert "simulated test call" not in opening
+        assert "approved test" in opening
+        for index, prompt in enumerate(prompts):
+            _prompt(ws, prompt)
+            last = index == len(prompts) - 1
+            messages = _collect(ws, until="end" if last else "last")
+            if not last:
+                assert all(message.get("type") != "end" for message in messages)
+            heard.append(_speech(messages))
+            if not last:
+                assert _load_request(request_id).outcome is None
+    return payload, heard, _load_request(request_id)
+
+
+def test_target_yes_after_details_confirms_the_food_order(outbound) -> None:
+    case = CONFIRMED_CASES[0]
+    payload, heard, request = _play(
+        outbound,
+        case,
+        ["Yes.", "The total is eighteen dollars.", "Twenty minutes.", "Yes."],
+    )
+    assert "goodbye" not in heard[0].lower()
+    assert heard[2] == "I have the total and the ETA. Say yes if you confirm this test request."
+    assert request.outcome == Outcome.CONFIRMED
+    assert request.request_payload == payload
+    assert request.outcome_details["confirmed_total"] == "18.00"
+    assert request.outcome_details["eta_minutes"] == 20
+    assert request.failure_reason is None
+    assert "recorded that confirmation" in heard[3]
+
+
+def test_target_yes_after_details_confirms_the_support_inquiry(outbound) -> None:
+    case = CONFIRMED_CASES[1]
+    payload, heard, request = _play(
+        outbound,
+        case,
+        ["The answer is the shipment leaves on Tuesday.", "Yes please"],
+    )
+    assert heard[0] == "I have those details. Say yes if you confirm this test request."
+    assert request.outcome == Outcome.CONFIRMED
+    assert request.request_payload == payload
+    assert request.outcome_details["answer"] == "the shipment leaves on Tuesday"
+    assert request.failure_reason is None
+
+
+def test_target_yes_after_details_confirms_item_availability(outbound) -> None:
+    case = CONFIRMED_CASES[4]
+    payload, heard, request = _play(
+        outbound,
+        case,
+        ["Holding it.", "It is in stock.", "Three dollars.", "Yes, that's correct"],
+    )
+    assert heard[2] == "I have those details. Say yes if you confirm this test request."
+    assert request.outcome == Outcome.CONFIRMED
+    assert request.request_payload == payload
+    assert request.outcome_details["in_stock"] is True
+    assert request.outcome_details["unit_price"] == "3.00"
+    assert request.outcome_details["hold_placed"] is True
+    assert request.failure_reason is None
+
+
+def test_conditional_yes_after_the_prompt_stays_unconfirmed(outbound) -> None:
+    case = CONFIRMED_CASES[0]
+    _payload, heard, request = _play(
+        outbound,
+        case,
+        [
+            "The total is eighteen dollars.",
+            "Twenty minutes.",
+            "yes, but only if you change the size",
+            "yes, but only if you change the size",
+        ],
+    )
+    assert heard[1] == "I have the total and the ETA. Say yes if you confirm this test request."
+    assert "say yes if you confirm" in heard[2].lower()
+    assert request.outcome == Outcome.UNCERTAIN
+    assert request.outcome != Outcome.CONFIRMED
+    assert "can't verify" in heard[3]
+
+
 def test_outbound_disclosure_is_spoken_once() -> None:
     """The target hears the AI disclosure once, in TwiML, on every scenario."""
     marker = "This is SpeakEase, an automated AI making a simulated test call."

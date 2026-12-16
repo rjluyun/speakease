@@ -105,6 +105,8 @@ class OutboundSession:
     # When the current target-silence window began. None until playback ends.
     silence_anchor: datetime | None = None
     outcome_fields: dict = field(default_factory=dict)
+    # True after the confirmation prompt was the last thing we asked.
+    awaiting_confirmation: bool = False
     turn_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
@@ -295,9 +297,11 @@ class OutboundRelay:
                     extraction=extraction,
                     clarified=session.clarified,
                     prior_fields=prior,
+                    awaiting_confirmation=session.awaiting_confirmation,
                 )
                 if decision.slots is not None:
                     session.outcome_fields = dict(decision.slots)
+                session.awaiting_confirmation = decision.awaiting_confirmation
                 log_turn(
                     self.settings,
                     leg="outbound",

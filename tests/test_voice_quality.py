@@ -6,9 +6,11 @@ import asyncio
 import json
 import logging
 import threading
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
 
+import pytest
 from fastapi.testclient import TestClient
 from twilio.request_validator import RequestValidator
 
@@ -328,6 +330,494 @@ def test_outbound_keeps_total_and_eta_and_ignores_soft_refusals() -> None:
     assert combined.outcome_details is not None
     assert combined.outcome_details["confirmed_total"] == "30.00"
     assert combined.outcome_details["eta_minutes"] == 20
+
+
+_WINDOW = {
+    "window_start": "2026-06-15T14:00:00+00:00",
+    "window_end": "2026-06-15T18:00:00+00:00",
+}
+_SUPPORT_PAYLOAD = {
+    "customer_name": "Ada Lovelace",
+    "question": "When does the fictional shipment leave?",
+    "reference_id": "REF12A",
+}
+_ITEM_PAYLOAD = {
+    "item_name": "Sparkling water",
+    "variant": "lime 12oz",
+    "quantity": 2,
+    "max_price": "4.00",
+    "request_hold": True,
+    "hold_name": "Ada Lovelace",
+}
+_APPOINTMENT_PAYLOAD = {
+    "patient_name": "Ada Lovelace",
+    "consultation_type": "GENERAL_CHECKUP",
+    "window_start": _WINDOW["window_start"],
+    "window_end": _WINDOW["window_end"],
+}
+_RESERVATION_PAYLOAD = {
+    "guest_name": "Ada Lovelace",
+    "party_size": 4,
+    "window_start": _WINDOW["window_start"],
+    "window_end": _WINDOW["window_end"],
+}
+_YES_LINES = [
+    "yes",
+    "Yes.",
+    "YES!",
+    "Yes please",
+    "Yes, that's correct",
+    "Yes, that is correct",
+    "Yes, thats correct",
+    "Yes, that\u2019s correct",
+    "Yeah.",
+    "Yep!",
+    "Uh, yes.",
+    "Yes! Yes!",
+    "YES YES",
+]
+
+
+@dataclass(frozen=True)
+class _ReadyYes:
+    scenario: ScenarioType
+    payload: dict
+    budget: Decimal | None
+    slots: dict
+    awaiting: bool
+    details: dict
+
+
+@dataclass(frozen=True)
+class _PhraseCase:
+    scenario: ScenarioType
+    payload: dict
+    budget: Decimal | None
+    utterance: str
+    details: dict
+
+
+def _outbound(
+    scenario: ScenarioType,
+    payload: dict,
+    budget: Decimal | None,
+    utterance: str,
+    *,
+    prior: dict | None = None,
+    awaiting: bool = False,
+    clarified: bool = False,
+    extraction: dict | None = None,
+):
+    return decide_outbound_turn(
+        scenario_type=scenario,
+        payload=payload,
+        authorized_budget=budget,
+        utterance=utterance,
+        extraction={"fields": {}} if extraction is None else extraction,
+        clarified=clarified,
+        prior_fields=prior,
+        awaiting_confirmation=awaiting,
+    )
+
+
+def _food_awaiting_yes() -> _ReadyYes:
+    payload = _food_payload()
+    budget = Decimal("40")
+    total = _outbound(ScenarioType.FOOD_ORDER, payload, budget, "The total is thirty dollars.")
+    assert total.outcome is None
+    assert total.awaiting_confirmation is False
+    eta = _outbound(
+        ScenarioType.FOOD_ORDER,
+        payload,
+        budget,
+        "Twenty minutes.",
+        prior=total.slots,
+        awaiting=total.awaiting_confirmation,
+    )
+    assert eta.outcome is None
+    assert eta.awaiting_confirmation is True
+    assert eta.speech == "I have the total and the ETA. Say yes if you confirm this test request."
+    assert eta.slots is not None
+    return _ReadyYes(
+        ScenarioType.FOOD_ORDER,
+        payload,
+        budget,
+        eta.slots,
+        eta.awaiting_confirmation,
+        {"confirmed_total": "30.00", "eta_minutes": 20},
+    )
+
+
+def _support_awaiting_yes() -> _ReadyYes:
+    heard = _outbound(
+        ScenarioType.SUPPORT_INQUIRY,
+        _SUPPORT_PAYLOAD,
+        None,
+        "The answer is the shipment leaves on Tuesday.",
+    )
+    assert heard.outcome is None
+    assert heard.awaiting_confirmation is True
+    assert heard.speech == "I have those details. Say yes if you confirm this test request."
+    assert heard.slots is not None
+    assert heard.slots["answer"] == "the shipment leaves on Tuesday"
+    return _ReadyYes(
+        ScenarioType.SUPPORT_INQUIRY,
+        _SUPPORT_PAYLOAD,
+        None,
+        heard.slots,
+        heard.awaiting_confirmation,
+        {"answer": "the shipment leaves on Tuesday"},
+    )
+
+
+def _item_awaiting_yes() -> _ReadyYes:
+    holding = _outbound(ScenarioType.ITEM_AVAILABILITY, _ITEM_PAYLOAD, None, "Holding it.")
+    assert holding.outcome is None
+    assert holding.awaiting_confirmation is False
+    assert holding.slots is not None
+    assert holding.slots["hold_placed"] is True
+    stock = _outbound(
+        ScenarioType.ITEM_AVAILABILITY,
+        _ITEM_PAYLOAD,
+        None,
+        "It is in stock.",
+        prior=holding.slots,
+        awaiting=holding.awaiting_confirmation,
+    )
+    assert stock.outcome is None
+    assert stock.awaiting_confirmation is False
+    assert stock.slots is not None
+    assert stock.slots["in_stock"] is True
+    price = _outbound(
+        ScenarioType.ITEM_AVAILABILITY,
+        _ITEM_PAYLOAD,
+        None,
+        "Three dollars.",
+        prior=stock.slots,
+        awaiting=stock.awaiting_confirmation,
+    )
+    assert price.outcome is None
+    assert price.awaiting_confirmation is True
+    assert price.speech == "I have those details. Say yes if you confirm this test request."
+    assert price.slots is not None
+    assert price.slots["unit_price"] == "3.00"
+    return _ReadyYes(
+        ScenarioType.ITEM_AVAILABILITY,
+        _ITEM_PAYLOAD,
+        None,
+        price.slots,
+        price.awaiting_confirmation,
+        {"in_stock": True, "unit_price": "3.00", "hold_placed": True},
+    )
+
+
+def _ready_yes(scenario: str) -> _ReadyYes:
+    if scenario == "food":
+        return _food_awaiting_yes()
+    if scenario == "support":
+        return _support_awaiting_yes()
+    return _item_awaiting_yes()
+
+
+@pytest.mark.parametrize("utterance", _YES_LINES)
+@pytest.mark.parametrize("scenario", ["food", "support", "item"])
+def test_plain_yes_after_the_confirmation_prompt_confirms(scenario: str, utterance: str) -> None:
+    ready = _ready_yes(scenario)
+    decision = _outbound(
+        ready.scenario,
+        ready.payload,
+        ready.budget,
+        utterance,
+        prior=ready.slots,
+        awaiting=ready.awaiting,
+    )
+    assert decision.outcome == Outcome.CONFIRMED
+    assert decision.outcome_details is not None
+    for key, value in ready.details.items():
+        assert decision.outcome_details[key] == value
+    assert "recorded that confirmation" in decision.speech
+
+
+_PHRASE_CASES = [
+    _PhraseCase(
+        ScenarioType.FOOD_ORDER,
+        _food_payload(),
+        Decimal("40"),
+        "Confirmed. The total is eighteen dollars and the ETA is twenty minutes.",
+        {"confirmed_total": "18.00", "eta_minutes": 20},
+    ),
+    _PhraseCase(
+        ScenarioType.FOOD_ORDER,
+        _food_payload(),
+        Decimal("40"),
+        "We confirm. The total is eighteen dollars and the ETA is twenty minutes.",
+        {"confirmed_total": "18.00", "eta_minutes": 20},
+    ),
+    _PhraseCase(
+        ScenarioType.FOOD_ORDER,
+        _food_payload(),
+        Decimal("40"),
+        "I confirm. The total is eighteen dollars and the ETA is twenty minutes.",
+        {"confirmed_total": "18.00", "eta_minutes": 20},
+    ),
+    _PhraseCase(
+        ScenarioType.FOOD_ORDER,
+        _food_payload(),
+        Decimal("40"),
+        "That works. The total is eighteen dollars and the ETA is twenty minutes.",
+        {"confirmed_total": "18.00", "eta_minutes": 20},
+    ),
+    _PhraseCase(
+        ScenarioType.FOOD_ORDER,
+        _food_payload(),
+        Decimal("40"),
+        "That works, but the total is eighteen dollars and the ETA is twenty minutes.",
+        {"confirmed_total": "18.00", "eta_minutes": 20},
+    ),
+    _PhraseCase(
+        ScenarioType.FOOD_ORDER,
+        _food_payload(),
+        Decimal("40"),
+        "We can do that. The total is eighteen dollars and the ETA is twenty minutes.",
+        {"confirmed_total": "18.00", "eta_minutes": 20},
+    ),
+    _PhraseCase(
+        ScenarioType.FOOD_ORDER,
+        _food_payload(),
+        Decimal("40"),
+        "Yes we can. The total is eighteen dollars and the ETA is twenty minutes.",
+        {"confirmed_total": "18.00", "eta_minutes": 20},
+    ),
+    _PhraseCase(
+        ScenarioType.APPOINTMENT_BOOKING,
+        _APPOINTMENT_PAYLOAD,
+        None,
+        "Booked for 3:00 PM.",
+        {"consultation_type": "GENERAL_CHECKUP"},
+    ),
+    _PhraseCase(
+        ScenarioType.RESTAURANT_RESERVATION,
+        _RESERVATION_PAYLOAD,
+        None,
+        "Reserved for 4 people at 3:00 PM.",
+        {"party_size": 4},
+    ),
+    _PhraseCase(
+        ScenarioType.ITEM_AVAILABILITY,
+        _ITEM_PAYLOAD,
+        None,
+        "In stock at 3 dollars and the hold is placed.",
+        {"in_stock": True, "unit_price": "3.00", "hold_placed": True},
+    ),
+    _PhraseCase(
+        ScenarioType.ITEM_AVAILABILITY,
+        _ITEM_PAYLOAD,
+        None,
+        "We'll hold it. In stock at 3 dollars.",
+        {"in_stock": True, "unit_price": "3.00", "hold_placed": True},
+    ),
+    _PhraseCase(
+        ScenarioType.ITEM_AVAILABILITY,
+        _ITEM_PAYLOAD,
+        None,
+        "We will hold it. In stock at 3 dollars.",
+        {"in_stock": True, "unit_price": "3.00", "hold_placed": True},
+    ),
+]
+
+
+@pytest.mark.parametrize("case", _PHRASE_CASES, ids=[case.utterance.split(".", 1)[0] for case in _PHRASE_CASES])
+def test_existing_confirmation_phrases_still_confirm(case: _PhraseCase) -> None:
+    decision = _outbound(case.scenario, case.payload, case.budget, case.utterance)
+    assert decision.outcome == Outcome.CONFIRMED
+    assert decision.outcome_details is not None
+    for key, value in case.details.items():
+        assert decision.outcome_details[key] == value
+
+
+def test_yes_before_details_are_complete_does_not_confirm() -> None:
+    payload = _food_payload()
+    budget = Decimal("40")
+    early = _outbound(ScenarioType.FOOD_ORDER, payload, budget, "Yes.")
+    assert early.outcome != Outcome.CONFIRMED
+    assert early.awaiting_confirmation is False
+
+    total = _outbound(ScenarioType.FOOD_ORDER, payload, budget, "The total is eighteen dollars.")
+    missing_eta = _outbound(
+        ScenarioType.FOOD_ORDER,
+        payload,
+        budget,
+        "YES!",
+        prior=total.slots,
+        awaiting=True,
+    )
+    assert missing_eta.outcome != Outcome.CONFIRMED
+    assert "eta" in missing_eta.speech.lower()
+
+    same_turn = _outbound(
+        ScenarioType.FOOD_ORDER,
+        payload,
+        budget,
+        "Yes. The total is eighteen dollars and the ETA is twenty minutes.",
+    )
+    assert same_turn.outcome != Outcome.CONFIRMED
+    assert same_turn.awaiting_confirmation is True
+    assert same_turn.slots is not None
+    assert same_turn.slots["confirmed_total"] == "18.00"
+    assert same_turn.slots["eta_minutes"] == 20
+    followed = _outbound(
+        ScenarioType.FOOD_ORDER,
+        payload,
+        budget,
+        "Yes.",
+        prior=same_turn.slots,
+        awaiting=same_turn.awaiting_confirmation,
+    )
+    assert followed.outcome == Outcome.CONFIRMED
+
+    question = _outbound(
+        ScenarioType.FOOD_ORDER,
+        payload,
+        budget,
+        "The total is eighteen dollars and the ETA is twenty minutes. What name is on this?",
+    )
+    assert question.action == "speak"
+    assert question.awaiting_confirmation is False
+    after_question = _outbound(
+        ScenarioType.FOOD_ORDER,
+        payload,
+        budget,
+        "Yes",
+        prior=question.slots,
+        awaiting=question.awaiting_confirmation,
+    )
+    assert after_question.outcome != Outcome.CONFIRMED
+    assert after_question.awaiting_confirmation is True
+
+    support = _outbound(ScenarioType.SUPPORT_INQUIRY, _SUPPORT_PAYLOAD, None, "Yes please")
+    assert support.outcome != Outcome.CONFIRMED
+    support_partial = _outbound(
+        ScenarioType.SUPPORT_INQUIRY,
+        _SUPPORT_PAYLOAD,
+        None,
+        "Yeah.",
+        prior={},
+        awaiting=True,
+    )
+    assert support_partial.outcome != Outcome.CONFIRMED
+
+    item = _outbound(
+        ScenarioType.ITEM_AVAILABILITY,
+        _ITEM_PAYLOAD,
+        None,
+        "Yes",
+        prior={"in_stock": True, "hold_placed": True},
+        awaiting=True,
+    )
+    assert item.outcome != Outcome.CONFIRMED
+    assert "price" in item.speech.lower()
+
+    forced = _outbound(
+        ScenarioType.FOOD_ORDER,
+        payload,
+        budget,
+        "Yes",
+        prior=_food_awaiting_yes().slots,
+        awaiting=False,
+        extraction={"intent": "confirm", "explicit_confirmation": True, "fields": {}},
+    )
+    assert forced.outcome != Outcome.CONFIRMED
+
+
+def test_support_yes_confirms_a_stored_ticket() -> None:
+    heard = _outbound(ScenarioType.SUPPORT_INQUIRY, _SUPPORT_PAYLOAD, None, "Ticket AB12cd.")
+    assert heard.awaiting_confirmation is True
+    assert heard.slots is not None
+    assert heard.slots["ticket_number"] == "AB12cd"
+    yes = _outbound(
+        ScenarioType.SUPPORT_INQUIRY,
+        _SUPPORT_PAYLOAD,
+        None,
+        "Yes.",
+        prior=heard.slots,
+        awaiting=heard.awaiting_confirmation,
+    )
+    assert yes.outcome == Outcome.CONFIRMED
+    assert yes.outcome_details is not None
+    assert yes.outcome_details["ticket_number"] == "AB12cd"
+
+
+@pytest.mark.parametrize("scenario", ["food", "support", "item"])
+@pytest.mark.parametrize(
+    "utterance",
+    [
+        "yes, but it's sold out",
+        "Yes, but it's sold out!",
+        "yes, plus a delivery fee",
+        "Yes please, plus a delivery fee",
+        "no",
+        "No.",
+        "nope",
+        "yes, but only if you change the size",
+        "Yes, that's correct, but it's sold out",
+        "Yes, that's correct, if we change the quantity",
+        "Yes?",
+        "not confirmed",
+    ],
+)
+def test_conditional_or_negative_replies_do_not_confirm(scenario: str, utterance: str) -> None:
+    ready = _ready_yes(scenario)
+    decision = _outbound(
+        ready.scenario,
+        ready.payload,
+        ready.budget,
+        utterance,
+        prior=ready.slots,
+        awaiting=ready.awaiting,
+    )
+    assert decision.outcome != Outcome.CONFIRMED
+    if utterance in {"yes, but it's sold out", "Yes, but it's sold out!", "Yes, that's correct, but it's sold out"}:
+        assert decision.outcome == Outcome.UNSUCCESSFUL
+    if utterance in {"yes, plus a delivery fee", "Yes please, plus a delivery fee", "no", "No.", "nope"}:
+        assert decision.outcome == Outcome.UNSUCCESSFUL
+    if utterance == "yes, but only if you change the size":
+        assert decision.outcome is None
+        repeated = _outbound(
+            ready.scenario,
+            ready.payload,
+            ready.budget,
+            utterance,
+            prior=ready.slots,
+            awaiting=ready.awaiting,
+            clarified=True,
+        )
+        assert repeated.outcome == Outcome.UNCERTAIN
+
+
+def test_yes_does_not_bypass_backend_validation() -> None:
+    food = _food_awaiting_yes()
+    over_budget = _outbound(
+        food.scenario,
+        food.payload,
+        food.budget,
+        "Yes",
+        prior={"confirmed_total": "50.00", "eta_minutes": 20},
+        awaiting=True,
+    )
+    assert over_budget.outcome == Outcome.UNSUCCESSFUL
+    assert over_budget.outcome != Outcome.CONFIRMED
+
+    item = _item_awaiting_yes()
+    over_max = _outbound(
+        item.scenario,
+        item.payload,
+        item.budget,
+        "Yes.",
+        prior={"in_stock": True, "unit_price": "9.00", "hold_placed": True},
+        awaiting=True,
+    )
+    assert over_max.outcome == Outcome.UNSUCCESSFUL
+    assert over_max.outcome != Outcome.CONFIRMED
 
 
 def test_conversation_relay_uses_documented_turn_and_interrupt_settings() -> None:
