@@ -117,7 +117,7 @@ The process boots when these are unset so `/health` can pass. Voice webhooks the
 | `TWILIO_PHONE_NUMBER` | unset | `sync: false` | E.164 or blank. | Caller ID for the target call and the customer callback. |
 | `ANTHROPIC_API_KEY` | unset | `sync: false` | Blank becomes unset. | Claude Haiku for intake and the target leg. The callback does not call the model. |
 | `ANTHROPIC_MODEL` | `claude-haiku-4-5` | `claude-haiku-4-5` | String. | Model id. Confirm the key can use it before a live call. This repo has not called the live Messages API. |
-| `ANTHROPIC_MAX_TOKENS` | `320` | `320` | Integer 64–800. | Cap per model call. The client does not retry. A `max_tokens` stop with no complete JSON object is a missed turn, not a guess. |
+| `ANTHROPIC_MAX_TOKENS` | `320` | `320` | Integer 64–800. The Messages call uses at least 320, so a lower configured value cannot cut off the JSON object. | Cap per model call. The client does not retry. A `max_tokens` stop keeps every complete JSON field and drops the unfinished one. |
 | `ANTHROPIC_TIMEOUT_SECONDS` | `8` | `8` | Number 1–20. | A slow turn fails closed and is logged with its latency. The client does not retry. |
 
 ### Call bounds and the worker

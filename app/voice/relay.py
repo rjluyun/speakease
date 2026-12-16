@@ -42,6 +42,7 @@ from app.voice.intake import (
     scalar_fields,
 )
 from app.voice.llm import LLM_ERRORS, IntakeModel, ModelTurnParser, system_prompt
+from app.voice.when import dubai_now
 from app.voice.turn_log import log_turn
 from app.voice.security import call_token_nonce, query_has_call_token, verify_call_token
 from app.scenarios.guards import find_payment_violations, find_phi_violations
@@ -284,11 +285,13 @@ class Relay:
         session = self.session
         assert session is not None
         state = _state_from(session)
+        now = clock.utcnow()
         messages = [
             {
                 "role": "user",
                 "content": (
-                    f"Current UTC date: {clock.utcnow().date().isoformat()}\n"
+                    f"Current UTC date: {now.date().isoformat()}\n"
+                    f"Current Dubai date: {dubai_now(now).date().isoformat()}\n"
                     f"Current scenario: {state.scenario.value if state.scenario else 'unknown'}\n"
                     f"Known fields (already captured, do not ask again): {json.dumps(prompt_draft(state))}\n"
                     f"Missing fields in order: {json.dumps(missing_field_names(state))}\n"
@@ -311,15 +314,9 @@ class Relay:
             return effect
         stop_reason = getattr(self.model, "last_stop_reason", None)
         truncated = bool(getattr(self.model, "last_truncated", False))
+        # A cut-off object still has its finished fields. The time, when the
+        # caller said one, is read from the utterance even if the object is empty.
         payload = parser.payload()
-        if truncated and not payload:
-            effect = note_unintelligible(state)
-            self._log_effect(effect, utterance, started, stop_reason=stop_reason or "max_tokens", truncated=True)
-            return effect
-        if not payload and not parser.say_text():
-            effect = note_unintelligible(state)
-            self._log_effect(effect, utterance, started, stop_reason=stop_reason or "unparsed", truncated=truncated)
-            return effect
         proposed, fields = scalar_fields(payload)
         effect = apply_extraction(
             state,

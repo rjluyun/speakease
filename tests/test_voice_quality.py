@@ -226,8 +226,8 @@ def test_spoken_numbers_names_and_weekday_times() -> None:
     when = datetime(2026, 12, 16, 15, tzinfo=timezone.utc)
     from app.voice.intake import _aware_datetime
 
-    assert _aware_datetime("Saturday 7 PM", now=when) == "2026-12-19T19:00:00+00:00"
-    assert _aware_datetime("Saturday at seven PM", now=when) == "2026-12-19T19:00:00+00:00"
+    assert _aware_datetime("Saturday 7 PM", now=when) == "2026-12-19T19:00:00+04:00"
+    assert _aware_datetime("Saturday at seven PM", now=when) == "2026-12-19T19:00:00+04:00"
     assert _aware_datetime("2026-06-15T14:00:00+00:00") == "2026-06-15T14:00:00+00:00"
     assert _aware_datetime("Saturday 7 PM EST", now=when) is None
 

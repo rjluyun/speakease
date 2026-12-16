@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
@@ -22,6 +22,7 @@ from app.scenarios.errors import BudgetExceededError, ScenarioValidationError
 from app.scenarios.guards import find_payment_violations, find_phi_violations
 from app.scenarios.menu import MENU, MENU_BY_ID
 from app.voice.numbers import money_mentioned, number_mentioned, parse_spoken_integer, spoken_count
+from app.voice.when import DUBAI, parse_caller_window, party_size_spoken, spoken_dubai_window, zone_choice
 
 _APPROVALS = frozenset(
     {
@@ -96,8 +97,8 @@ _LABELS = {
     "reference_id": "a fictional reference id",
     "patient_name": "a fictional name",
     "consultation_type": "the kind of visit",
-    "window_start": "a start time with a timezone",
-    "window_end": "an end time with a timezone",
+    "window_start": "a day and time",
+    "window_end": "a day and time",
     "guest_name": "a fictional name",
     "party_size": "the party size",
     "item_name": "the item",
@@ -135,8 +136,8 @@ _EXAMPLE = {
     "reference_id": "What fictional reference id? For example, REF-1042.",
     "patient_name": "What fictional name should I use? For example, Alex.",
     "consultation_type": "What kind of visit? For example, a general checkup.",
-    "window_start": "What start time, with a timezone? For example, Saturday at 7 PM UTC.",
-    "window_end": "What end time, with a timezone? For example, Saturday at 9 PM UTC.",
+    "window_start": "What day and time? For example, Friday at 7 PM, or tomorrow 3 to 4.",
+    "window_end": "What day and time? For example, Friday at 7 PM, or tomorrow 3 to 4.",
     "guest_name": "What fictional name should I use? For example, Alex.",
     "party_size": "How many people? For example, four.",
     "item_name": "Which item? For example, sparkling water.",
@@ -154,8 +155,8 @@ _CHOICE = {
     "reference_id": "Say a short fictional reference, like REF-1042.",
     "patient_name": "Say a fictional first and last name, like Alex Example.",
     "consultation_type": "Say checkup, dental, vision, or physiotherapy.",
-    "window_start": "Say a start time with a timezone, like Saturday 7 PM UTC.",
-    "window_end": "Say an end time with a timezone, like Saturday 9 PM UTC.",
+    "window_start": "Say a day and a time, like Friday at 7 PM, or tomorrow 3 to 4.",
+    "window_end": "Say a day and a time, like Friday at 7 PM, or tomorrow 3 to 4.",
     "guest_name": "Say a fictional first and last name, like Alex Example.",
     "party_size": "Say how many people, from one to twelve.",
     "item_name": "Say the item name, like sparkling water.",
@@ -169,32 +170,19 @@ _SCENARIO_HINTS = {
     ScenarioType.RESTAURANT_RESERVATION: ("reservation", "restaurant", "table for", "party of"),
     ScenarioType.ITEM_AVAILABILITY: ("availability", "in stock", "stock check", "on hold"),
 }
-_WEEKDAYS = {
-    "monday": 0,
-    "tuesday": 1,
-    "wednesday": 2,
-    "thursday": 3,
-    "friday": 4,
-    "saturday": 5,
-    "sunday": 6,
-}
-_UNSUPPORTED_ZONE = re.compile(
-    r"\b(est|edt|pst|pdt|cst|cdt|mst|mdt|eastern|pacific|central|mountain)\b",
-    re.IGNORECASE,
-)
-_CLOCK_DIGIT = re.compile(r"\b(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)\b", re.IGNORECASE)
-_CLOCK_WORD = re.compile(
-    r"\b(one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)"
-    r"(?:\s+(fifteen|thirty))?\s*(a\.?m\.?|p\.?m\.?)\b",
-    re.IGNORECASE,
-)
 _TIME_HINT = re.compile(
     r"\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday|today|tomorrow|tonight|"
-    r"morning|afternoon|evening|utc|gmt)\b"
+    r"morning|afternoon|evening|utc|gmt|dubai|gst|uae)\b"
     r"|\b\d{1,2}(?::\d{2})?\s*(a\.?m\.?|p\.?m\.?)\b"
     r"|\b\d{4}-\d{2}-\d{2}\b",
     re.IGNORECASE,
 )
+# A start with no end is still a complete answer. The caller is not asked again.
+_DEFAULT_WINDOW_HOURS = {
+    ScenarioType.RESTAURANT_RESERVATION: 2,
+    ScenarioType.APPOINTMENT_BOOKING: 1,
+}
+_ISO_PREFIX = re.compile(r"\d{4}-\d{2}-\d{2}(?:[T\s]|$)")
 
 
 @dataclass
@@ -295,6 +283,7 @@ def apply_extraction(
     fields: dict[str, Any],
     say: str,
     utterance: str = "",
+    now: datetime | None = None,
 ) -> TurnEffect:
     """Merge one extraction into ``state`` and choose the next spoken line.
 
@@ -302,15 +291,19 @@ def apply_extraction(
     A non-empty validated value is kept when a later turn extracts null.
     A different non-empty value overwrites only when the caller said it
     (or when ``utterance`` is empty, which is the direct unit-test path).
+    Reservation and appointment times come from the caller's words. The
+    model's calendar date is not used when those words include a day or a clock.
     """
     del say
+    moment = now if now is not None else clock.utcnow()
     active, switching = _active_scenario(state, scenario, utterance)
     if active is None:
         return note_unintelligible(state)
 
     draft = {} if switching else dict(state.draft)
     budget = None if active != ScenarioType.FOOD_ORDER else (None if switching else state.budget)
-    normalized, parsed_budget = _normalize(active, fields)
+    fields = _with_caller_window(active, fields, utterance, moment)
+    normalized, parsed_budget = _normalize(active, fields, now=moment)
     changed: dict[str, Any] = {}
     for key, value in normalized.items():
         if not _can_overwrite(key, value, draft.get(key), utterance):
@@ -318,6 +311,8 @@ def apply_extraction(
         if draft.get(key) != value:
             draft[key] = value
             changed[key] = value
+    if _ensure_default_end(active, draft):
+        changed["window_end"] = draft["window_end"]
     budget_changed = False
     if active == ScenarioType.FOOD_ORDER and parsed_budget is not None:
         allow_budget = (
@@ -461,7 +456,7 @@ def speech_for_code(code: str) -> str:
         return "I can't change an account, password, or plan. I can only ask one approved question."
     if code in {"WINDOW_INVALID", "WINDOW_TOO_WIDE", "OUTSIDE_WINDOW", "TIMEZONE_REQUIRED"}:
         return (
-            "I need a timezone-aware start and end, at most fourteen days apart, "
+            "I need the end to be after the start, at most fourteen days apart, "
             "and any preferred time has to fall inside that window."
         )
     if code == "INVALID_NAME":
@@ -507,16 +502,15 @@ def summarize(scenario: ScenarioType, payload: dict[str, Any], budget: Decimal |
     if scenario == ScenarioType.APPOINTMENT_BOOKING:
         kind = str(payload.get("consultation_type") or "").replace("_", " ").lower()
         return (
-            f"Here is the simulated appointment for {payload.get('patient_name')}: a {kind} between "
-            f"{payload.get('window_start')} and {payload.get('window_end')}. "
-            "I will not collect medical details. Say yes if you approve, or tell me what to change."
+            f"Here is the simulated appointment for {payload.get('patient_name')}: a {kind}, "
+            f"{_window_phrase(payload)}. "
+            "I will not collect medical details. Say yes to approve, or tell me what to change."
         )
     if scenario == ScenarioType.RESTAURANT_RESERVATION:
         return (
             f"Here is the simulated reservation for {payload.get('guest_name')}, "
-            f"party of {payload.get('party_size')}, between {payload.get('window_start')} and "
-            f"{payload.get('window_end')}. No deposit. "
-            "Say yes if you approve, or tell me what to change."
+            f"party of {payload.get('party_size')}, {_window_phrase(payload)}. No deposit. "
+            "Say yes to approve, or tell me what to change."
         )
     hold = "with a same-day hold" if payload.get("request_hold") else "without a hold"
     price = payload.get("max_price")
@@ -617,7 +611,12 @@ def _payload_input(scenario: ScenarioType, draft: dict[str, Any]) -> dict[str, A
     return payload
 
 
-def _normalize(scenario: ScenarioType, fields: dict[str, Any]) -> tuple[dict[str, Any], Decimal | None]:
+def _normalize(
+    scenario: ScenarioType,
+    fields: dict[str, Any],
+    *,
+    now: datetime | None = None,
+) -> tuple[dict[str, Any], Decimal | None]:
     budget = _money(fields.get("authorized_budget")) if "authorized_budget" in fields else None
     payload: dict[str, Any] = {}
     if scenario == ScenarioType.FOOD_ORDER:
@@ -633,15 +632,15 @@ def _normalize(scenario: ScenarioType, fields: dict[str, Any]) -> tuple[dict[str
     elif scenario == ScenarioType.APPOINTMENT_BOOKING:
         _put(payload, "patient_name", _text(fields.get("patient_name"), 80))
         _put(payload, "consultation_type", _consultation(fields.get("consultation_type")))
-        _put(payload, "window_start", _aware_datetime(fields.get("window_start")))
-        _put(payload, "window_end", _aware_datetime(fields.get("window_end")))
-        _put(payload, "preferred_time", _aware_datetime(fields.get("preferred_time")))
+        _put(payload, "window_start", _aware_datetime(fields.get("window_start"), now=now))
+        _put(payload, "window_end", _aware_datetime(fields.get("window_end"), now=now))
+        _put(payload, "preferred_time", _aware_datetime(fields.get("preferred_time"), now=now))
         _put(payload, "notes", _text(fields.get("notes"), 240))
     elif scenario == ScenarioType.RESTAURANT_RESERVATION:
         _put(payload, "guest_name", _text(fields.get("guest_name"), 80))
         _put(payload, "party_size", _quantity(fields.get("party_size"), 12))
-        _put(payload, "window_start", _aware_datetime(fields.get("window_start")))
-        _put(payload, "window_end", _aware_datetime(fields.get("window_end")))
+        _put(payload, "window_start", _aware_datetime(fields.get("window_start"), now=now))
+        _put(payload, "window_end", _aware_datetime(fields.get("window_end"), now=now))
         _put(payload, "seating_preference", _seating(fields.get("seating_preference")))
         _put(payload, "dietary_note", _text(fields.get("dietary_note"), 200))
     else:
@@ -788,7 +787,87 @@ def _aware_datetime(value: object, *, now: datetime | None = None) -> str | None
         parsed = None
     if parsed is not None and parsed.tzinfo is not None and parsed.utcoffset() is not None:
         return parsed.isoformat()
-    return _spoken_datetime(text, now if now is not None else clock.utcnow())
+    moment = now if now is not None else clock.utcnow()
+    if parsed is not None and parsed.tzinfo is None and _ISO_PREFIX.match(text):
+        # A clock with no offset is Dubai local time, not a missing answer.
+        return parsed.replace(tzinfo=DUBAI).isoformat()
+    spoken = parse_caller_window(text, now=moment, default_hours=1)
+    if spoken is None:
+        return None
+    return spoken[0].isoformat()
+
+
+def _with_caller_window(
+    scenario: ScenarioType,
+    fields: dict[str, Any],
+    utterance: str,
+    moment: datetime,
+) -> dict[str, Any]:
+    """Prefer the caller's words over a model-invented calendar date.
+
+    A named zone other than Dubai or UTC drops the model's time so an Eastern
+    offset cannot sneak in through the JSON. A start with no end uses the
+    scenario's default length.
+    """
+    copied = dict(fields)
+    if scenario not in _DEFAULT_WINDOW_HOURS:
+        return copied
+    if utterance.strip() and zone_choice(utterance) == "reject":
+        copied.pop("window_start", None)
+        copied.pop("window_end", None)
+        copied.pop("preferred_time", None)
+        return copied
+    hours = _DEFAULT_WINDOW_HOURS[scenario]
+    window = parse_caller_window(utterance, now=moment, default_hours=hours) if utterance.strip() else None
+    if window is None:
+        raw = copied.get("window_start")
+        if isinstance(raw, str) and not _ISO_PREFIX.match(raw.strip()):
+            window = parse_caller_window(raw, now=moment, default_hours=hours)
+    if window is None:
+        return copied
+    start, end = window
+    copied["window_start"] = start.isoformat()
+    copied["window_end"] = end.isoformat()
+    copied.pop("preferred_time", None)
+    return copied
+
+
+def _ensure_default_end(scenario: ScenarioType, draft: dict[str, Any]) -> bool:
+    hours = _DEFAULT_WINDOW_HOURS.get(scenario)
+    if hours is None or draft.get("window_end") not in (None, ""):
+        return False
+    start = _parse_aware(draft.get("window_start"))
+    if start is None:
+        return False
+    draft["window_end"] = (start + timedelta(hours=hours)).isoformat()
+    return True
+
+
+def _window_phrase(payload: dict[str, Any]) -> str:
+    start = _parse_aware(payload.get("window_start"))
+    end = _parse_aware(payload.get("window_end"))
+    if start is None or end is None:
+        return f"between {payload.get('window_start')} and {payload.get('window_end')}"
+    return spoken_dubai_window(start, end)
+
+
+def _parse_aware(value: object) -> datetime | None:
+    if isinstance(value, datetime):
+        if value.tzinfo is None or value.utcoffset() is None:
+            return None
+        return value
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return None
+    return parsed
 
 
 def _json_ready(value: Any) -> Any:
@@ -823,6 +902,16 @@ def _scenario_mentioned(scenario: ScenarioType, utterance: str) -> bool:
 def _can_overwrite(key: str, new: Any, old: Any, utterance: str) -> bool:
     if new is None or new == "":
         return False
+    # "3 to 4" is a time range. Those digits must not become the party size.
+    # A turn with no time still accepts the model's party size, as before.
+    if (
+        key == "party_size"
+        and isinstance(new, int)
+        and utterance.strip()
+        and parse_caller_window(utterance, now=clock.utcnow(), default_hours=1) is not None
+        and not party_size_spoken(new, utterance)
+    ):
+        return False
     if old in (None, ""):
         return True
     if new == old:
@@ -834,7 +923,9 @@ def _can_overwrite(key: str, new: Any, old: Any, utterance: str) -> bool:
 
 def _mentioned(key: str, value: Any, utterance: str) -> bool:
     text = utterance.casefold()
-    if key in {"quantity", "party_size"} and isinstance(value, int):
+    if key == "party_size" and isinstance(value, int):
+        return party_size_spoken(value, utterance)
+    if key == "quantity" and isinstance(value, int):
         return number_mentioned(value, text)
     if key in {"authorized_budget", "max_price"}:
         return money_mentioned(Decimal(str(value)), text)
@@ -857,7 +948,9 @@ def _mentioned(key: str, value: Any, utterance: str) -> bool:
             return re.search(r"\b(yes|hold)\b", text) is not None
         return re.search(r"\b(no|without|don't|do not)\b", text) is not None
     if key in {"window_start", "window_end", "preferred_time"}:
-        return _TIME_HINT.search(utterance) is not None
+        if _TIME_HINT.search(utterance) is not None:
+            return True
+        return parse_caller_window(utterance, now=clock.utcnow(), default_hours=1) is not None
     if isinstance(value, str):
         tokens = [token for token in re.findall(r"[a-z0-9]+", value.casefold()) if len(token) >= 2]
         return any(token in text for token in tokens)
@@ -894,8 +987,16 @@ def _acknowledge(
     if scenario == ScenarioType.FOOD_ORDER:
         return _ack_food(changed, draft, budget)
     bits: list[str] = []
+    spoke_window = False
     for key, value in changed.items():
         if key in {"notes", "dietary_note"}:
+            continue
+        if key in {"window_start", "window_end", "preferred_time"}:
+            if not spoke_window:
+                phrase = _window_phrase(draft)
+                if phrase:
+                    bits.append(phrase)
+                spoke_window = True
             continue
         bits.append(str(value).replace("_", " "))
     if not bits:
@@ -926,47 +1027,3 @@ def _ack_food(changed: dict[str, Any], draft: dict[str, Any], budget: Decimal | 
     return "Got it — " + " ".join(bits) + "."
 
 
-def _spoken_datetime(text: str, now: datetime) -> str | None:
-    """Interpret a weekday and a clock time as UTC.
-
-    A named US timezone is not converted. The slot stays missing so the caller
-    can give UTC instead of an offset this server would have to guess.
-    """
-    if _UNSUPPORTED_ZONE.search(text):
-        return None
-    lowered = text.casefold().replace(".", "")
-    match = _CLOCK_DIGIT.search(lowered)
-    if match:
-        hour = int(match.group(1))
-        minute = int(match.group(2) or 0)
-        suffix = match.group(3).replace(".", "")
-    else:
-        word = _CLOCK_WORD.search(lowered)
-        if word is None:
-            return None
-        parsed_hour = parse_spoken_integer(word.group(1))
-        if parsed_hour is None:
-            return None
-        hour = parsed_hour
-        minute = 30 if word.group(2) == "thirty" else 15 if word.group(2) == "fifteen" else 0
-        suffix = word.group(3).replace(".", "")
-    if hour < 1 or hour > 12 or minute > 59:
-        return None
-    if suffix == "pm" and hour != 12:
-        hour += 12
-    if suffix == "am" and hour == 12:
-        hour = 0
-    day = None
-    for name, index in _WEEKDAYS.items():
-        if re.search(rf"\b{name}\b", lowered):
-            delta = (index - now.weekday()) % 7
-            day = now.date() + timedelta(days=delta)
-            break
-    if day is None and re.search(r"\btomorrow\b", lowered):
-        day = (now + timedelta(days=1)).date()
-    if day is None and re.search(r"\btoday\b", lowered):
-        day = now.date()
-    if day is None:
-        return None
-    moment = datetime(day.year, day.month, day.day, hour, minute, tzinfo=timezone.utc)
-    return moment.isoformat()
