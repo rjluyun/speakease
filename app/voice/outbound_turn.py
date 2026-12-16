@@ -168,12 +168,12 @@ def outbound_system_prompt(scenario: Scenario) -> str:
 
 
 def opening_speech(scenario: Scenario, payload: dict, authorized_budget: Decimal | None) -> str:
-    summary = scenario.summarize_outbound(payload, authorized_budget=authorized_budget)
-    return (
-        "This is SpeakEase, an automated AI making a simulated test call. "
-        "This is not a real order, booking, payment, or medical inquiry. "
-        + summary
-    )
+    """Approved-request summary spoken after Twilio's welcome greeting.
+
+    The AI and simulated-test disclosure is ``OUTBOUND_GREETING`` in the
+    outbound TwiML. It is not repeated here, so the target hears it once.
+    """
+    return scenario.summarize_outbound(payload, authorized_budget=authorized_budget)
 
 
 def decide_outbound_turn(

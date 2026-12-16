@@ -91,6 +91,8 @@ def conversation_relay_twiml(*, public_base_url: str, token: str) -> str:
     )
 
 
+# Spoken once, by Twilio, before the server's opening summary. The relay
+# opening must not repeat it.
 OUTBOUND_GREETING = (
     "This is SpeakEase, an automated AI making a simulated test call. "
     "This is not a real order, booking, payment, or medical inquiry."
@@ -112,6 +114,8 @@ def outbound_conversation_relay_twiml(*, public_base_url: str, token: str) -> st
         "<ConversationRelay "
         f"url={quoteattr(url)} "
         f"welcomeGreeting={quoteattr(OUTBOUND_GREETING)} "
+        # speaker-events reports agentSpeaking on/off so silence starts after playback.
+        'events="speaker-events" '
         f"{_RELAY_SPEECH}"
         f"hints={quoteattr(_HINTS)}>"
         f"<Parameter name=\"callToken\" value={quoteattr(token)}/>"
