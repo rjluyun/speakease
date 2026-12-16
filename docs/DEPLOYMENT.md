@@ -104,6 +104,7 @@ Put a consenting participant's number here only in the Dashboard or a local untr
 | `PYTHON_VERSION` | Render's runtime default | `3.12.8` | Render Python runtime pin. Not read by `Settings`. | Interpreter for the build and start commands. |
 | `APP_ENV` | `local` | `production` | `local`, `test`, or `production`. | `production` requires an `https` public origin and marks the admin cookie `Secure`. |
 | `LOG_LEVEL` | `INFO` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL`. | JSON logs on stdout. Phone numbers are masked. `sk-ant-` and bearer tokens are redacted. |
+| `VOICE_DEBUG` | `false` | `false` | Boolean. | Per-turn slot log. Off leaves a latency line only. On also logs the masked transcript, extracted fields, merged slots, missing fields, and the question spoken. |
 
 ### Twilio and Anthropic
 
@@ -116,8 +117,8 @@ The process boots when these are unset so `/health` can pass. Voice webhooks the
 | `TWILIO_PHONE_NUMBER` | unset | `sync: false` | E.164 or blank. | Caller ID for the target call and the customer callback. |
 | `ANTHROPIC_API_KEY` | unset | `sync: false` | Blank becomes unset. | Claude Haiku for intake and the target leg. The callback does not call the model. |
 | `ANTHROPIC_MODEL` | `claude-haiku-4-5` | `claude-haiku-4-5` | String. | Model id. Confirm the key can use it before a live call. This repo has not called the live Messages API. |
-| `ANTHROPIC_MAX_TOKENS` | `320` | `320` | Integer 64–800. | Cap per model call. The client does not retry. |
-| `ANTHROPIC_TIMEOUT_SECONDS` | `8` | `8` | Number 1–20. | A slow turn fails closed. |
+| `ANTHROPIC_MAX_TOKENS` | `320` | `320` | Integer 64–800. | Cap per model call. The client does not retry. A `max_tokens` stop with no complete JSON object is a missed turn, not a guess. |
+| `ANTHROPIC_TIMEOUT_SECONDS` | `8` | `8` | Number 1–20. | A slow turn fails closed and is logged with its latency. The client does not retry. |
 
 ### Call bounds and the worker
 

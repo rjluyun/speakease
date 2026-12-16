@@ -30,7 +30,32 @@ DISCLOSURE = (
     "or an item availability check. What should this test cover?"
 )
 
-_HINTS = "Margherita,Pepperoni,Veggie Supreme,appointment,reservation,availability"
+_HINTS = "Margherita,Pepperoni,Veggie Supreme,small,medium,large,appointment,reservation,availability,budget"
+
+# Speech settings verified against Twilio's ConversationRelay noun and turn-detection docs:
+# https://www.twilio.com/docs/voice/conversationrelay/conversationrelay-noun
+# https://www.twilio.com/docs/voice/conversationrelay/turn-detection
+# turnDetection uses Twilio's model so a mid-sentence pause does not end the turn.
+# turnMinSilence is 1000ms (allowed 100-2000). speechTimeout is 2000ms, which is more
+# than 300ms above turnMinSilence, as that page requires. interruptSensitivity medium
+# and ignoreBackchannel stop short "yeah" / "okay" from cutting the agent off.
+# speechModel is left unset: for Deepgram en-US the documented default is nova-3-general.
+# Flux is not set because it bypasses Twilio turn detection. reportInputDuringAgentSpeech
+# stays at the documented default none; barge-in still arrives after interruptible
+# playback stops, and the relay keeps that utterance's extraction.
+_RELAY_SPEECH = (
+    'welcomeGreetingInterruptible="any" '
+    'language="en-US" '
+    'ttsProvider="Google" '
+    'voice="en-US-Chirp3-HD-Aoede" '
+    'transcriptionProvider="Deepgram" '
+    'turnDetection="true" '
+    'turnMinSilence="1000" '
+    'speechTimeout="2000" '
+    'interruptible="any" '
+    'interruptSensitivity="medium" '
+    'ignoreBackchannel="true" '
+)
 
 
 def inbound_action_url(public_base_url: str) -> str:
@@ -59,13 +84,7 @@ def conversation_relay_twiml(*, public_base_url: str, token: str) -> str:
         "<ConversationRelay "
         f"url={quoteattr(url)} "
         f"welcomeGreeting={quoteattr(DISCLOSURE)} "
-        'welcomeGreetingInterruptible="any" '
-        'language="en-US" '
-        'ttsProvider="Google" '
-        'voice="en-US-Chirp3-HD-Aoede" '
-        'transcriptionProvider="Deepgram" '
-        'speechTimeout="auto" '
-        'interruptible="any" '
+        f"{_RELAY_SPEECH}"
         f"hints={quoteattr(_HINTS)}>"
         f"<Parameter name=\"callToken\" value={quoteattr(token)}/>"
         "</ConversationRelay></Connect></Response>"
@@ -93,13 +112,7 @@ def outbound_conversation_relay_twiml(*, public_base_url: str, token: str) -> st
         "<ConversationRelay "
         f"url={quoteattr(url)} "
         f"welcomeGreeting={quoteattr(OUTBOUND_GREETING)} "
-        'welcomeGreetingInterruptible="any" '
-        'language="en-US" '
-        'ttsProvider="Google" '
-        'voice="en-US-Chirp3-HD-Aoede" '
-        'transcriptionProvider="Deepgram" '
-        'speechTimeout="auto" '
-        'interruptible="any" '
+        f"{_RELAY_SPEECH}"
         f"hints={quoteattr(_HINTS)}>"
         f"<Parameter name=\"callToken\" value={quoteattr(token)}/>"
         "</ConversationRelay></Connect></Response>"

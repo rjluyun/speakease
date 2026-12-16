@@ -1147,3 +1147,33 @@ def test_restart_lookup_attaches_the_accepted_call_sid(outbound) -> None:
     assert _post_status(client, form).status_code == 200
     assert _load_request(request_id).outcome == Outcome.UNSUCCESSFUL
     assert len(crashed.calls) == 1
+
+
+def test_outbound_keeps_a_total_and_does_not_treat_no_problem_as_a_refusal(outbound) -> None:
+    client, dialer, model = outbound
+    request_id, payload = _store_request(CONFIRMED_CASES[0])
+    _dial(dialer)
+    call_sid = "CA" + f"{1:032x}"
+    opened = _post_twiml(client, _answered_form(call_sid))
+    model.scripts.append(_reply({}, intent="unclear", explicit=False))
+    model.scripts.append(_reply({}, intent="unclear", explicit=False))
+    model.scripts.append(_reply({}, explicit=True))
+    with client.websocket_connect(OUTBOUND_RELAY_PATH) as ws:
+        _setup(ws, call_sid, _token(opened.text))
+        _collect(ws)
+        _prompt(ws, "No problem.")
+        greeting = _collect(ws)
+        assert all(message.get("type") != "end" for message in greeting)
+        heard = _speech(greeting)
+        assert "goodbye" not in heard.lower()
+        _prompt(ws, "The total is eighteen dollars and the ETA is twenty minutes.")
+        remembered = _speech(_collect(ws))
+        assert "yes" in remembered.lower()
+        assert "what are those" not in remembered.lower()
+        _prompt(ws, "Yes, that is confirmed.")
+        _collect(ws, until="end")
+    request = _load_request(request_id)
+    assert request.outcome == Outcome.CONFIRMED
+    assert request.request_payload == payload
+    assert request.outcome_details["confirmed_total"] == "18.00"
+    assert request.outcome_details["eta_minutes"] == 20

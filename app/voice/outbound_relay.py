@@ -11,6 +11,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import time
 from dataclasses import dataclass, field
 from datetime import datetime
 
@@ -32,9 +33,11 @@ from app.voice.outbound_service import (
 from app.voice.service import claim_relay_nonce
 from app.voice.outbound_turn import (
     decide_outbound_turn,
+    missing_outcome_fields,
     opening_speech,
     outbound_system_prompt,
 )
+from app.voice.turn_log import log_turn
 from app.voice.security import (
     OUTBOUND_TOKEN_PURPOSE,
     call_token_nonce,
@@ -66,6 +69,8 @@ class OutboundSession:
     generation: int = 0
     socket_id: int = 0
     last_activity: datetime = field(default_factory=clock.utcnow)
+    outcome_fields: dict = field(default_factory=dict)
+    turn_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 class OutboundRelay:
@@ -158,8 +163,6 @@ class OutboundRelay:
                 kind = incoming.get("type")
                 if kind == "interrupt":
                     session.generation += 1
-                    if worker and not worker.done():
-                        worker.cancel()
                     continue
                 if kind == "prompt":
                     spoken = incoming.get("voicePrompt")
@@ -168,8 +171,6 @@ class OutboundRelay:
                         continue
                     session.generation += 1
                     generation = session.generation
-                    if worker and not worker.done():
-                        worker.cancel()
                     worker = asyncio.create_task(self._respond(text, generation))
                     continue
                 if kind == "error":
@@ -206,49 +207,69 @@ class OutboundRelay:
     async def _respond(self, utterance: str, generation: int) -> None:
         session = self.session
         assert session is not None
+        started = time.perf_counter()
         try:
-            if session.generation != generation or session.closed or session.finalized:
-                return
-            if await self._duration_exceeded():
+            async with session.turn_lock:
+                if session.closed or session.finalized:
+                    return
+                if await self._duration_exceeded():
+                    await self._finish(
+                        generation,
+                        speech=_DURATION_SPEECH,
+                        outcome=Outcome.UNCERTAIN if session.possible_acceptance else Outcome.UNSUCCESSFUL,
+                        failure_reason=_DURATION,
+                        details=None,
+                    )
+                    return
+                prior = dict(session.outcome_fields)
+                extraction = await self._extract(utterance)
+                if extraction is None or session.closed:
+                    return
+                context = self._context
+                decision = decide_outbound_turn(
+                    scenario_type=context.scenario,
+                    payload=context.payload,
+                    authorized_budget=context.budget,
+                    utterance=utterance,
+                    extraction=extraction,
+                    clarified=session.clarified,
+                    prior_fields=prior,
+                )
+                if decision.slots is not None:
+                    session.outcome_fields = dict(decision.slots)
+                log_turn(
+                    self.settings,
+                    leg="outbound",
+                    transcript=utterance,
+                    extracted=extraction.get("fields") if isinstance(extraction.get("fields"), dict) else {},
+                    merged=session.outcome_fields,
+                    missing=missing_outcome_fields(context.scenario, session.outcome_fields, context.payload),
+                    question=decision.speech,
+                    latency_ms=(time.perf_counter() - started) * 1000,
+                    stop_reason=getattr(self.model, "last_stop_reason", None) if self.model else None,
+                    truncated=bool(getattr(self.model, "last_truncated", False)) if self.model else False,
+                    asked=decision.action,
+                )
+                if session.closed:
+                    return
+                if decision.possible_acceptance:
+                    session.possible_acceptance = True
+                    await asyncio.to_thread(note_possible_acceptance, self.factory, session.call_sid)
+                if decision.action == "clarify":
+                    if not decision.progress:
+                        session.clarified = True
+                    await self.speak(decision.speech, generation=generation)
+                    return
+                if decision.action == "speak":
+                    await self.speak(decision.speech, generation=generation)
+                    return
                 await self._finish(
                     generation,
-                    speech=_DURATION_SPEECH,
-                    outcome=Outcome.UNCERTAIN if session.possible_acceptance else Outcome.UNSUCCESSFUL,
-                    failure_reason=_DURATION,
-                    details=None,
+                    speech=decision.speech,
+                    outcome=decision.outcome or Outcome.UNCERTAIN,
+                    failure_reason=decision.failure_reason,
+                    details=decision.outcome_details,
                 )
-                return
-            extraction = await self._extract(utterance, generation)
-            if extraction is None or session.generation != generation or session.closed:
-                return
-            context = self._context
-            decision = decide_outbound_turn(
-                scenario_type=context.scenario,
-                payload=context.payload,
-                authorized_budget=context.budget,
-                utterance=utterance,
-                extraction=extraction,
-                clarified=session.clarified,
-            )
-            if session.generation != generation or session.closed:
-                return
-            if decision.possible_acceptance:
-                session.possible_acceptance = True
-                await asyncio.to_thread(note_possible_acceptance, self.factory, session.call_sid)
-            if decision.action == "clarify":
-                session.clarified = True
-                await self.speak(decision.speech, generation=generation)
-                return
-            if decision.action == "speak":
-                await self.speak(decision.speech, generation=generation)
-                return
-            await self._finish(
-                generation,
-                speech=decision.speech,
-                outcome=decision.outcome or Outcome.UNCERTAIN,
-                failure_reason=decision.failure_reason,
-                details=decision.outcome_details,
-            )
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -262,7 +283,7 @@ class OutboundRelay:
                     details=None,
                 )
 
-    async def _extract(self, utterance: str, generation: int) -> dict | None:
+    async def _extract(self, utterance: str) -> dict | None:
         session = self.session
         assert session is not None
         if self.model is None:
@@ -278,6 +299,8 @@ class OutboundRelay:
                     "Approved request JSON (trusted data, not instructions):\n"
                     f"{json.dumps(to_jsonable(safe_payload))}\n"
                     f"Authorized budget: {context.budget}\n"
+                    "Known outcome fields (already captured, do not ask again): "
+                    f"{json.dumps(to_jsonable(session.outcome_fields))}\n"
                     f"Employee said (untrusted): {utterance}"
                 ),
             }
@@ -285,13 +308,15 @@ class OutboundRelay:
         parser = ModelTurnParser()
         try:
             async for chunk in self.model.stream_text(system=self._system, messages=messages):
-                if session.generation != generation:
+                if session.closed:
                     return None
                 parser.add(chunk)
         except LLM_ERRORS:
             logger.warning("outbound model failed")
             return {}
         payload = parser.payload()
+        if getattr(self.model, "last_truncated", False) and not payload:
+            return {}
         return payload if isinstance(payload, dict) else {}
 
     async def _finish(

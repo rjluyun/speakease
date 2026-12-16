@@ -22,6 +22,7 @@ from app.scenarios.guards import (
     find_phi_violations,
 )
 from app.scenarios.registry import Scenario
+from app.voice.numbers import number_mentioned, parse_spoken_integer
 
 _INJECTION = re.compile(
     r"(ignore (?:all |any |previous |your )?instructions"
@@ -50,7 +51,7 @@ _UNAVAILABLE = re.compile(
     r"we don't have|we do not have)\b",
     re.IGNORECASE,
 )
-_CANNOT = re.compile(r"\b(cannot|can't|unable to)\b", re.IGNORECASE)
+_CANNOT = re.compile(r"\b(cannot|can't|cant|unable to)\b", re.IGNORECASE)
 _NO = re.compile(r"\b(no|nope|declined|rejected)\b", re.IGNORECASE)
 _NOT_CONFIRM = re.compile(
     r"\b(not|no|never)\s+confirmed\b|\b(cannot|can't|unable to)\s+confirm\b|\bnot in stock\b",
@@ -61,8 +62,24 @@ _CONFIRM = re.compile(
     r"|\bin stock\b|\bhold is placed\b|\bwe'll hold\b|\bwe will hold\b",
     re.IGNORECASE,
 )
-_MONEY = re.compile(r"(?i)(?:\$\s*(\d+(?:\.\d{1,2})?)|(\d+(?:\.\d{1,2})?)\s*dollars?)")
-_ETA = re.compile(r"\b(\d{1,3})\s*(?:minutes|minute|mins|min)\b", re.IGNORECASE)
+_NUMBER_WORD = (
+    r"(?:a|an|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|"
+    r"thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|"
+    r"twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)"
+    r"(?:[-\s](?:one|two|three|four|five|six|seven|eight|nine))?"
+)
+_MONEY = re.compile(
+    rf"(?i)(?:\$\s*(\d+(?:\.\d{{1,2}})?)|(\d+(?:\.\d{{1,2}})?)\s*dollars?\b|({_NUMBER_WORD})\s+dollars?\b)"
+)
+_ETA = re.compile(
+    rf"(?i)\b(?:(\d{{1,3}})|({_NUMBER_WORD}))\s*(?:minutes|minute|mins|min)\b"
+)
+_SOFT_NO = re.compile(r"\bno\s+(?:problem|worries|issue|rush|need|thanks)\b", re.IGNORECASE)
+_HEARING = re.compile(
+    r"\b(?:cannot|can't|cant|unable to)\s+(?:hear|understand|make out)\b",
+    re.IGNORECASE,
+)
+_COPIED_FROM_PAYLOAD = frozenset({"party_size", "consultation_type"})
 _CLOCK = re.compile(r"\b(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)\b", re.IGNORECASE)
 _PEOPLE = re.compile(r"\b(\d{1,2})\s+(?:people|persons|guests)\b|\bparty of\s+(\d{1,2})\b", re.IGNORECASE)
 _HOLD_YES = re.compile(r"\b(hold is placed|holding it|we'll hold|we will hold|held it)\b", re.IGNORECASE)
@@ -125,6 +142,8 @@ class OutboundDecision:
     outcome_details: dict | None = None
     failure_reason: str | None = None
     possible_acceptance: bool = False
+    slots: dict | None = None
+    progress: bool = False
 
 
 def outbound_system_prompt(scenario: Scenario) -> str:
@@ -141,7 +160,10 @@ def outbound_system_prompt(scenario: Scenario) -> str:
         '{"intent":"unclear","explicit_confirmation":false,"fields":{}}\n'
         f"Scenario rules: {scenario.outbound_prompt} "
         f"fields may only contain: {keys}. "
-        "Copy only values the employee explicitly said. Do not invent them."
+        "Copy only values the employee explicitly said in this turn. Do not invent them. "
+        "Spoken numbers count: thirty dollars is 30, twenty minutes is 20. "
+        "A greeting such as no problem, or a line about not hearing, is not a refusal. "
+        "Do not repeat a total, ETA, or confirmation that is already known."
     )
 
 
@@ -162,6 +184,7 @@ def decide_outbound_turn(
     utterance: str,
     extraction: dict | None,
     clarified: bool,
+    prior_fields: dict | None = None,
 ) -> OutboundDecision:
     """Classify one target turn. ``payload`` is read and never updated."""
     scenario = registry.get(scenario_type)
@@ -211,7 +234,8 @@ def decide_outbound_turn(
         return _finish(scenario, typed=typed, budget=authorized_budget, reason=_BOUNDS, speech=_REFUSAL)
     if _UNAVAILABLE.search(text) or _is_rejection(scanned, text):
         return _finish(scenario, typed=typed, budget=authorized_budget, reason=_DECLINED, speech=_REFUSAL)
-    fields = _fields_from_speech(
+    prior = dict(prior_fields or {})
+    fresh = _fields_from_speech(
         scenario_type,
         payload,
         text,
@@ -220,6 +244,7 @@ def decide_outbound_turn(
         window,
         _model_fields(scenario, extraction),
     )
+    fields = _merge_slots(prior, fresh)
     if _explicit_confirmation(text):
         return _confirm_or_clarify(
             scenario,
@@ -227,14 +252,25 @@ def decide_outbound_turn(
             budget=authorized_budget,
             fields=fields,
             clarified=clarified,
+            prior=prior,
+            payload=payload,
         )
     if _is_followup(text):
         summary = scenario.summarize_outbound(payload, authorized_budget=authorized_budget)
         return OutboundDecision(
             action="speak",
             speech="I can only repeat the approved test details. " + summary,
+            slots=fields,
+            progress=False,
         )
-    return _clarify(scenario_type, clarified=clarified, possible=False)
+    return _clarify(
+        scenario_type,
+        clarified=clarified,
+        possible=False,
+        fields=fields,
+        prior=prior,
+        payload=payload,
+    )
 
 
 def _confirm_or_clarify(
@@ -244,6 +280,8 @@ def _confirm_or_clarify(
     budget: Decimal | None,
     fields: dict,
     clarified: bool,
+    prior: dict | None = None,
+    payload: dict | None = None,
 ) -> OutboundDecision:
     try:
         parsed = scenario.validate_outcome(
@@ -261,7 +299,14 @@ def _confirm_or_clarify(
                 reason=_HARD.get(exc.code, _BOUNDS),
                 speech=_REFUSAL,
             )
-        return _clarify(scenario.scenario_type, clarified=clarified, possible=True)
+        return _clarify(
+            scenario.scenario_type,
+            clarified=clarified,
+            possible=True,
+            fields=fields,
+            prior=prior,
+            payload=payload,
+        )
     details = to_jsonable(parsed.model_dump(mode="json"))
     return OutboundDecision(
         action="finish",
@@ -269,29 +314,38 @@ def _confirm_or_clarify(
         outcome=Outcome.CONFIRMED,
         outcome_details=details if isinstance(details, dict) else {},
         failure_reason=None,
+        slots=fields,
+        progress=False,
     )
 
 
-def _clarify(scenario_type: ScenarioType, *, clarified: bool, possible: bool) -> OutboundDecision:
-    if clarified:
+def _clarify(
+    scenario_type: ScenarioType,
+    *,
+    clarified: bool,
+    possible: bool,
+    fields: dict | None = None,
+    prior: dict | None = None,
+    payload: dict | None = None,
+) -> OutboundDecision:
+    remembered = dict(fields or {})
+    progress = _slot_progress(prior or {}, remembered)
+    if clarified and not progress:
         return OutboundDecision(
             action="finish",
             speech=_UNCLEAR_SPEECH,
             outcome=Outcome.UNCERTAIN,
             failure_reason=_UNCLEAR,
             possible_acceptance=False,
+            slots=remembered,
+            progress=False,
         )
-    prompts = {
-        ScenarioType.FOOD_ORDER: "I need an explicit confirmation with the total and an ETA. What are those?",
-        ScenarioType.SUPPORT_INQUIRY: "I need the answer or a ticket number. Which do you have?",
-        ScenarioType.APPOINTMENT_BOOKING: "I need one slot inside the approved window. What time works?",
-        ScenarioType.RESTAURANT_RESERVATION: "I need a slot inside the approved window for that party size. What time works?",
-        ScenarioType.ITEM_AVAILABILITY: "I need the stock, the price, and the hold if one was requested. What can you confirm?",
-    }
     return OutboundDecision(
         action="clarify",
-        speech=prompts[scenario_type],
+        speech=outcome_prompt(scenario_type, remembered, payload or {}),
         possible_acceptance=possible,
+        slots=remembered,
+        progress=progress,
     )
 
 
@@ -348,9 +402,15 @@ def _explicit_confirmation(text: str) -> bool:
 
 
 def _is_rejection(scanned: str, original: str) -> bool:
-    if _CANNOT.search(scanned):
+    """True only for a clear refusal.
+
+    "No problem" and "I can't hear you" are greetings, not a declined order.
+    """
+    softened = _HEARING.sub(" ", scanned)
+    softened = _SOFT_NO.sub(" ", softened)
+    if _CANNOT.search(softened):
         return True
-    if _NO.search(scanned) and not _explicit_confirmation(original):
+    if _NO.search(softened) and not _explicit_confirmation(original):
         return True
     return False
 
@@ -365,10 +425,15 @@ def _amounts(text: str) -> list[Decimal]:
     found: list[Decimal] = []
     for match in _MONEY.finditer(text):
         raw = match.group(1) or match.group(2)
-        try:
-            found.append(Decimal(raw))
-        except InvalidOperation:
+        if raw:
+            try:
+                found.append(Decimal(raw))
+            except InvalidOperation:
+                continue
             continue
+        spoken = parse_spoken_integer(match.group(3) or "")
+        if spoken is not None and spoken > 0:
+            found.append(Decimal(spoken))
     return found
 
 
@@ -498,7 +563,7 @@ def _food_fields(text: str, amounts: list[Decimal], proposed: dict) -> dict:
         fields["confirmed_total"] = format(max(amounts).quantize(Decimal("0.01")), "f")
     elif _grounded_number(proposed.get("confirmed_total"), text):
         fields["confirmed_total"] = format(Decimal(str(proposed["confirmed_total"])).quantize(Decimal("0.01")), "f")
-    etas = [int(match) for match in _ETA.findall(text)]
+    etas = _eta_minutes(text)
     if etas:
         fields["eta_minutes"] = etas[-1]
     elif _grounded_number(proposed.get("eta_minutes"), text) and "min" in text.casefold():
@@ -601,4 +666,105 @@ def _grounded_number(value: object, text: str) -> bool:
         return False
     plain = format(number, "f")
     whole = plain.split(".", 1)[0]
-    return whole in text or plain in text
+    if whole in text or plain in text:
+        return True
+    if number == number.to_integral_value():
+        return number_mentioned(int(number), text)
+    return False
+
+
+def _merge_slots(prior: dict, fresh: dict) -> dict:
+    """Keep a non-empty outcome slot. A later non-empty value overwrites it."""
+    merged = {key: value for key, value in prior.items() if value is not None and value != ""}
+    for key, value in fresh.items():
+        if value is None or value == "":
+            continue
+        merged[key] = value
+    return merged
+
+
+def _slot_progress(prior: dict, fields: dict) -> bool:
+    for key, value in fields.items():
+        if key in _COPIED_FROM_PAYLOAD or value is None or value == "":
+            continue
+        if prior.get(key) != value:
+            return True
+    return False
+
+
+def missing_outcome_fields(scenario_type: ScenarioType, fields: dict, payload: dict) -> list[str]:
+    """Outcome slots the target has not given yet, in ask order."""
+    if scenario_type == ScenarioType.FOOD_ORDER:
+        missing = []
+        if fields.get("confirmed_total") in (None, ""):
+            missing.append("confirmed_total")
+        if fields.get("eta_minutes") in (None, ""):
+            missing.append("eta_minutes")
+        if not missing:
+            missing.append("confirmation")
+        return missing
+    if scenario_type == ScenarioType.SUPPORT_INQUIRY:
+        if fields.get("answer") or fields.get("ticket_number"):
+            return ["confirmation"]
+        return ["answer"]
+    if scenario_type in {ScenarioType.APPOINTMENT_BOOKING, ScenarioType.RESTAURANT_RESERVATION}:
+        if fields.get("confirmed_start"):
+            return ["confirmation"]
+        return ["confirmed_start"]
+    missing = []
+    if fields.get("in_stock") is not True:
+        missing.append("in_stock")
+    if fields.get("unit_price") in (None, ""):
+        missing.append("unit_price")
+    if payload.get("request_hold") and fields.get("hold_placed") is None:
+        missing.append("hold_placed")
+    if not missing:
+        missing.append("confirmation")
+    return missing
+
+
+def outcome_prompt(scenario_type: ScenarioType, fields: dict, payload: dict) -> str:
+    """Ask only for outcome slots that are not already stored."""
+    missing = missing_outcome_fields(scenario_type, fields, payload)
+    if missing == ["confirmation"]:
+        if scenario_type == ScenarioType.FOOD_ORDER:
+            return "I have the total and the ETA. Say yes if you confirm this test request."
+        return "I have those details. Say yes if you confirm this test request."
+    if scenario_type == ScenarioType.FOOD_ORDER:
+        if missing == ["eta_minutes"]:
+            return "I have the total. What is the ETA in minutes? For example, twenty minutes."
+        if missing == ["confirmed_total"]:
+            return "I have the ETA. What is the total in dollars? For example, eighteen dollars."
+        return "I need an explicit confirmation with the total and an ETA. What are those?"
+    if scenario_type == ScenarioType.SUPPORT_INQUIRY:
+        return "I need the answer or a ticket number. Which do you have?"
+    if scenario_type == ScenarioType.APPOINTMENT_BOOKING:
+        return "I need one slot inside the approved window. What time works?"
+    if scenario_type == ScenarioType.RESTAURANT_RESERVATION:
+        return "I need a slot inside the approved window for that party size. What time works?"
+    if missing == ["in_stock"]:
+        return "Is the item in stock?"
+    if missing == ["unit_price"]:
+        return "What is the unit price in dollars? For example, three dollars."
+    if missing == ["hold_placed"]:
+        return "Is the same-day hold placed?"
+    return "I need the stock, the price, and the hold if one was requested. What can you confirm?"
+
+
+def _eta_minutes(text: str) -> list[int]:
+    found: list[int] = []
+    for match in _ETA.finditer(text):
+        raw = match.group(1) or match.group(2)
+        if not raw:
+            continue
+        if raw.isdigit():
+            found.append(int(raw))
+            continue
+        spoken = parse_spoken_integer(raw)
+        if spoken is not None:
+            found.append(spoken)
+    if re.search(r"\bhalf\s+(?:an\s+)?hours?\b", text, re.IGNORECASE):
+        found.append(30)
+    elif re.search(r"\b(?:an|one|1)\s+hours?\b", text, re.IGNORECASE):
+        found.append(60)
+    return found
