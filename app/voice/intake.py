@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
+from app import clock
 from app.enums import ScenarioType
 from app.jsonutil import to_jsonable
 from app.phone import mask_text
@@ -19,6 +21,7 @@ from app.scenarios import registry
 from app.scenarios.errors import BudgetExceededError, ScenarioValidationError
 from app.scenarios.guards import find_payment_violations, find_phi_violations
 from app.scenarios.menu import MENU, MENU_BY_ID
+from app.voice.numbers import money_mentioned, number_mentioned, parse_spoken_integer, spoken_count
 
 _APPROVALS = frozenset(
     {
@@ -119,6 +122,80 @@ SILENCE_SPEECH = "I have not heard you, so I will not place the test request. Go
 SILENCE_CHECK = "Are you still there? I have not placed the test request."
 REPEAT_SPEECH = "I didn't catch that. Please say it one more time, without payment or medical details."
 
+# The server asks for one missing field. The first string is the specific
+# reprompt (with an example). The second is the choice format after two misses.
+_EXAMPLE = {
+    "scenario": "Which is this: a food order, a support question, an appointment, a reservation, or an item check?",
+    "menu_item_id": "Which pizza? For example, pepperoni.",
+    "size": "What size? For example, large.",
+    "quantity": "How many? For example, one.",
+    "customer_name": "What fictional name should I use? For example, Alex.",
+    "authorized_budget": "What's your budget in dollars? For example, thirty dollars.",
+    "question": "What should I ask? For example, where is my order?",
+    "reference_id": "What fictional reference id? For example, REF-1042.",
+    "patient_name": "What fictional name should I use? For example, Alex.",
+    "consultation_type": "What kind of visit? For example, a general checkup.",
+    "window_start": "What start time, with a timezone? For example, Saturday at 7 PM UTC.",
+    "window_end": "What end time, with a timezone? For example, Saturday at 9 PM UTC.",
+    "guest_name": "What fictional name should I use? For example, Alex.",
+    "party_size": "How many people? For example, four.",
+    "item_name": "Which item? For example, sparkling water.",
+    "hold_name": "What fictional name should I put on the hold? For example, Alex.",
+    "confirm": "Say yes if you approve, or tell me what to change.",
+}
+_CHOICE = {
+    "scenario": "Say food order, support question, appointment, reservation, or availability.",
+    "menu_item_id": "Say margherita, pepperoni, or veggie supreme.",
+    "size": "Say small, medium, or large.",
+    "quantity": "Say a number from one to five.",
+    "customer_name": "Say a fictional first and last name, like Alex Example.",
+    "authorized_budget": "Say a budget, like thirty dollars.",
+    "question": "Say the question I should ask the test desk.",
+    "reference_id": "Say a short fictional reference, like REF-1042.",
+    "patient_name": "Say a fictional first and last name, like Alex Example.",
+    "consultation_type": "Say checkup, dental, vision, or physiotherapy.",
+    "window_start": "Say a start time with a timezone, like Saturday 7 PM UTC.",
+    "window_end": "Say an end time with a timezone, like Saturday 9 PM UTC.",
+    "guest_name": "Say a fictional first and last name, like Alex Example.",
+    "party_size": "Say how many people, from one to twelve.",
+    "item_name": "Say the item name, like sparkling water.",
+    "hold_name": "Say a fictional name for the hold, like Alex Example.",
+    "confirm": "Say yes to approve, or say the field to change.",
+}
+_SCENARIO_HINTS = {
+    ScenarioType.FOOD_ORDER: ("pizza", "food", "pepperoni", "margherita", "veggie"),
+    ScenarioType.SUPPORT_INQUIRY: ("support", "ticket", "reference"),
+    ScenarioType.APPOINTMENT_BOOKING: ("appointment", "checkup", "dental", "vision", "physio", "doctor", "clinic"),
+    ScenarioType.RESTAURANT_RESERVATION: ("reservation", "restaurant", "table for", "party of"),
+    ScenarioType.ITEM_AVAILABILITY: ("availability", "in stock", "stock check", "on hold"),
+}
+_WEEKDAYS = {
+    "monday": 0,
+    "tuesday": 1,
+    "wednesday": 2,
+    "thursday": 3,
+    "friday": 4,
+    "saturday": 5,
+    "sunday": 6,
+}
+_UNSUPPORTED_ZONE = re.compile(
+    r"\b(est|edt|pst|pdt|cst|cdt|mst|mdt|eastern|pacific|central|mountain)\b",
+    re.IGNORECASE,
+)
+_CLOCK_DIGIT = re.compile(r"\b(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)\b", re.IGNORECASE)
+_CLOCK_WORD = re.compile(
+    r"\b(one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)"
+    r"(?:\s+(fifteen|thirty))?\s*(a\.?m\.?|p\.?m\.?)\b",
+    re.IGNORECASE,
+)
+_TIME_HINT = re.compile(
+    r"\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday|today|tomorrow|tonight|"
+    r"morning|afternoon|evening|utc|gmt)\b"
+    r"|\b\d{1,2}(?::\d{2})?\s*(a\.?m\.?|p\.?m\.?)\b"
+    r"|\b\d{4}-\d{2}-\d{2}\b",
+    re.IGNORECASE,
+)
+
 
 @dataclass
 class IntakeState:
@@ -127,6 +204,8 @@ class IntakeState:
     draft: dict[str, Any]
     budget: Decimal | None
     payload_input: dict[str, Any] | None
+    miss_field: str | None = None
+    miss_count: int = 0
 
 
 @dataclass
@@ -134,6 +213,8 @@ class TurnEffect:
     state: IntakeState
     speech: str
     use_model_say: bool
+    extracted: dict[str, Any] | None = None
+    asked: str = ""
 
 
 def is_explicit_approval(text: str) -> bool:
@@ -207,18 +288,47 @@ def scalar_fields(payload: dict) -> tuple[ScenarioType | None, dict[str, Any]]:
     return scenario, fields
 
 
-def apply_extraction(state: IntakeState, *, scenario: ScenarioType | None, fields: dict[str, Any], say: str) -> TurnEffect:
-    """Merge one extraction into ``state`` and choose the next spoken line."""
-    active = scenario or state.scenario
-    draft = {} if scenario is not None and scenario != state.scenario else dict(state.draft)
-    budget = None if active != ScenarioType.FOOD_ORDER else state.budget
-    if active is None:
-        return TurnEffect(state=_collecting(None, {}, None), speech=ASK_SCENARIO, use_model_say=False)
+def apply_extraction(
+    state: IntakeState,
+    *,
+    scenario: ScenarioType | None,
+    fields: dict[str, Any],
+    say: str,
+    utterance: str = "",
+) -> TurnEffect:
+    """Merge one extraction into ``state`` and choose the next spoken line.
 
+    ``say`` is the model's proposed sentence. The server does not speak it.
+    A non-empty validated value is kept when a later turn extracts null.
+    A different non-empty value overwrites only when the caller said it
+    (or when ``utterance`` is empty, which is the direct unit-test path).
+    """
+    del say
+    active, switching = _active_scenario(state, scenario, utterance)
+    if active is None:
+        return note_unintelligible(state)
+
+    draft = {} if switching else dict(state.draft)
+    budget = None if active != ScenarioType.FOOD_ORDER else (None if switching else state.budget)
     normalized, parsed_budget = _normalize(active, fields)
-    if parsed_budget is not None:
-        budget = parsed_budget
-    draft.update(normalized)
+    changed: dict[str, Any] = {}
+    for key, value in normalized.items():
+        if not _can_overwrite(key, value, draft.get(key), utterance):
+            continue
+        if draft.get(key) != value:
+            draft[key] = value
+            changed[key] = value
+    budget_changed = False
+    if active == ScenarioType.FOOD_ORDER and parsed_budget is not None:
+        allow_budget = (
+            budget is None
+            or not utterance.strip()
+            or budget == parsed_budget
+            or money_mentioned(parsed_budget, utterance)
+        )
+        if allow_budget and budget != parsed_budget:
+            budget = parsed_budget
+            budget_changed = True
     refusal = _refusal_code(active, draft, fields)
     if refusal:
         safe_draft = _without_sensitive(active, draft)
@@ -226,15 +336,28 @@ def apply_extraction(state: IntakeState, *, scenario: ScenarioType | None, field
             state=_collecting(active, safe_draft, budget),
             speech=speech_for_code(refusal),
             use_model_say=False,
+            extracted=changed,
+            asked="refusal",
         )
 
     missing = _missing(active, draft, budget)
     if missing:
-        speech = say if say_is_safe(say) else _ask(missing)
+        if not changed and not budget_changed:
+            held = _collecting(
+                active,
+                draft,
+                budget,
+                miss_field=state.miss_field,
+                miss_count=state.miss_count,
+            )
+            return note_unintelligible(held)
+        speech = _progress_speech(active, changed, draft, budget if budget_changed else None, missing)
         return TurnEffect(
             state=_collecting(active, draft, budget),
             speech=speech,
-            use_model_say=say_is_safe(say),
+            use_model_say=False,
+            extracted=changed,
+            asked=missing[0],
         )
 
     payload_input = _payload_input(active, draft)
@@ -245,12 +368,16 @@ def apply_extraction(state: IntakeState, *, scenario: ScenarioType | None, field
             state=_collecting(active, draft, budget),
             speech=speech_for_budget(exc),
             use_model_say=False,
+            extracted=changed,
+            asked="budget",
         )
     except ScenarioValidationError as exc:
         return TurnEffect(
             state=_collecting(active, _drop_failed(active, draft, exc.code), budget),
             speech=speech_for_code(exc.code),
             use_model_say=False,
+            extracted=changed,
+            asked="invalid",
         )
 
     dumped = to_jsonable(validated.model_dump(mode="json"))
@@ -261,7 +388,61 @@ def apply_extraction(state: IntakeState, *, scenario: ScenarioType | None, field
         budget=budget,
         payload_input=payload_input,
     )
-    return TurnEffect(state=confirmed, speech=summarize(active, dumped, budget), use_model_say=False)
+    return TurnEffect(
+        state=confirmed,
+        speech=summarize(active, dumped, budget),
+        use_model_say=False,
+        extracted=changed or dict(draft),
+        asked="summary",
+    )
+
+
+def note_unintelligible(state: IntakeState) -> TurnEffect:
+    """Reprompt the current field, then offer a choice after a second miss."""
+    if state.phase == "confirming":
+        count = state.miss_count + 1 if state.miss_field == "confirm" else 1
+        kept = IntakeState(
+            phase="confirming",
+            scenario=state.scenario,
+            draft=dict(state.draft),
+            budget=state.budget,
+            payload_input=None if state.payload_input is None else dict(state.payload_input),
+            miss_field="confirm",
+            miss_count=count,
+        )
+        return TurnEffect(
+            state=kept,
+            speech=_failure_prompt("confirm", count),
+            use_model_say=False,
+            extracted={},
+            asked="confirm",
+        )
+    if state.scenario is None:
+        field = "scenario"
+        draft: dict[str, Any] = {}
+        budget = None
+    else:
+        missing = _missing(state.scenario, state.draft, state.budget)
+        field = missing[0] if missing else "scenario"
+        draft = dict(state.draft)
+        budget = state.budget
+    count = state.miss_count + 1 if state.miss_field == field else 1
+    return TurnEffect(
+        state=_collecting(state.scenario, draft, budget, miss_field=field, miss_count=count),
+        speech=_failure_prompt(field, count),
+        use_model_say=False,
+        extracted={},
+        asked=field,
+    )
+
+
+def missing_field_names(state: IntakeState) -> list[str]:
+    """Required fields still empty, in ask order. ``scenario`` when none is chosen."""
+    if state.phase == "confirming":
+        return []
+    if state.scenario is None:
+        return ["scenario"]
+    return _missing(state.scenario, state.draft, state.budget)
 
 
 def speech_for_code(code: str) -> str:
@@ -356,8 +537,23 @@ def prompt_draft(state: IntakeState) -> dict[str, Any]:
     return draft
 
 
-def _collecting(scenario: ScenarioType | None, draft: dict[str, Any], budget: Decimal | None) -> IntakeState:
-    return IntakeState(phase="collecting", scenario=scenario, draft=draft, budget=budget, payload_input=None)
+def _collecting(
+    scenario: ScenarioType | None,
+    draft: dict[str, Any],
+    budget: Decimal | None,
+    *,
+    miss_field: str | None = None,
+    miss_count: int = 0,
+) -> IntakeState:
+    return IntakeState(
+        phase="collecting",
+        scenario=scenario,
+        draft=draft,
+        budget=budget,
+        payload_input=None,
+        miss_field=miss_field,
+        miss_count=miss_count,
+    )
 
 
 def _missing(scenario: ScenarioType, draft: dict[str, Any], budget: Decimal | None) -> list[str]:
@@ -370,8 +566,10 @@ def _missing(scenario: ScenarioType, draft: dict[str, Any], budget: Decimal | No
 
 
 def _ask(missing: list[str]) -> str:
-    labels = [_LABELS.get(name, name.replace("_", " ")) for name in missing[:4]]
-    return "I still need " + ", ".join(labels) + "."
+    """Ask for the first missing field only."""
+    if not missing:
+        return ASK_SCENARIO
+    return _EXAMPLE.get(missing[0], "I still need " + _LABELS.get(missing[0], missing[0].replace("_", " ")) + ".")
 
 
 def _refusal_code(scenario: ScenarioType, draft: dict[str, Any], fields: dict[str, Any]) -> str | None:
@@ -488,6 +686,10 @@ def _menu_id(value: object) -> str | None:
 def _size(value: object) -> str | None:
     if not isinstance(value, str):
         return None
+    folded = value.casefold()
+    for word, mapped in (("small", "SMALL"), ("medium", "MEDIUM"), ("large", "LARGE")):
+        if re.search(rf"\b{word}\b", folded):
+            return mapped
     key = value.strip().upper()
     mapped = {"S": "SMALL", "M": "MEDIUM", "L": "LARGE"}.get(key, key)
     if mapped in {"SMALL", "MEDIUM", "LARGE"}:
@@ -503,8 +705,16 @@ def _quantity(value: object, upper: int) -> int | None:
         number = value
     elif isinstance(value, float) and value.is_integer():
         number = int(value)
-    elif isinstance(value, str) and value.strip().isdigit():
-        number = int(value.strip())
+    elif isinstance(value, str):
+        stripped = value.strip()
+        if stripped.isdigit():
+            number = int(stripped)
+        else:
+            number = parse_spoken_integer(stripped)
+            if number is None:
+                match = re.search(r"\b\d+\b", stripped)
+                if match:
+                    number = int(match.group(0))
     if number is None or number < 1 or number > upper:
         return None
     return number
@@ -516,9 +726,16 @@ def _money(value: object) -> Decimal | None:
     try:
         if isinstance(value, str):
             cleaned = value.strip().replace("$", "").replace(",", "")
+            cleaned = re.sub(r"(?i)\b(dollars?|bucks?)\b", "", cleaned).strip()
             if not cleaned:
                 return None
-            amount = Decimal(cleaned)
+            try:
+                amount = Decimal(cleaned)
+            except InvalidOperation:
+                spoken = parse_spoken_integer(cleaned)
+                if spoken is None:
+                    return None
+                amount = Decimal(spoken)
         else:
             amount = Decimal(str(value))
     except (InvalidOperation, ValueError):
@@ -558,26 +775,198 @@ def _seating(value: object) -> str | None:
     return _SEATING.get(key)
 
 
-def _aware_datetime(value: object) -> str | None:
+def _aware_datetime(value: object, *, now: datetime | None = None) -> str | None:
     if not isinstance(value, str):
         return None
     text = value.strip()
     if not text:
         return None
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
-    from datetime import datetime
-
+    iso = text[:-1] + "+00:00" if text.endswith("Z") else text
     try:
-        parsed = datetime.fromisoformat(text)
+        parsed = datetime.fromisoformat(iso)
     except ValueError:
-        return None
-    if parsed.tzinfo is None or parsed.utcoffset() is None:
-        return None
-    return parsed.isoformat()
+        parsed = None
+    if parsed is not None and parsed.tzinfo is not None and parsed.utcoffset() is not None:
+        return parsed.isoformat()
+    return _spoken_datetime(text, now if now is not None else clock.utcnow())
 
 
 def _json_ready(value: Any) -> Any:
     if isinstance(value, Decimal):
         return format(value, "f")
     return value
+
+
+def _active_scenario(
+    state: IntakeState,
+    scenario: ScenarioType | None,
+    utterance: str,
+) -> tuple[ScenarioType | None, bool]:
+    """Return the scenario to keep and whether the draft should reset.
+
+    A model that repeats a different scenario name does not wipe slots unless
+    the caller actually named that scenario. An empty utterance (direct tests)
+    still allows the switch.
+    """
+    if scenario is None or state.scenario is None or scenario == state.scenario:
+        return scenario or state.scenario, False
+    if not utterance.strip() or _scenario_mentioned(scenario, utterance):
+        return scenario, True
+    return state.scenario, False
+
+
+def _scenario_mentioned(scenario: ScenarioType, utterance: str) -> bool:
+    text = utterance.casefold()
+    return any(hint in text for hint in _SCENARIO_HINTS.get(scenario, ()))
+
+
+def _can_overwrite(key: str, new: Any, old: Any, utterance: str) -> bool:
+    if new is None or new == "":
+        return False
+    if old in (None, ""):
+        return True
+    if new == old:
+        return True
+    if not utterance.strip():
+        return True
+    return _mentioned(key, new, utterance)
+
+
+def _mentioned(key: str, value: Any, utterance: str) -> bool:
+    text = utterance.casefold()
+    if key in {"quantity", "party_size"} and isinstance(value, int):
+        return number_mentioned(value, text)
+    if key in {"authorized_budget", "max_price"}:
+        return money_mentioned(Decimal(str(value)), text)
+    if key == "size" and isinstance(value, str):
+        return value.casefold() in text
+    if key == "menu_item_id" and isinstance(value, str):
+        if value.casefold() in text:
+            return True
+        pizza = MENU_BY_ID.get(value)
+        return bool(pizza and pizza.name.casefold() in text)
+    if key == "consultation_type" and isinstance(value, str):
+        folded = value.replace("_", " ").casefold()
+        if folded in text or value.casefold() in text:
+            return True
+        return any(alias in text and code == value for alias, code in _CONSULTATION.items())
+    if key == "seating_preference" and isinstance(value, str):
+        return value.casefold() in text
+    if key == "request_hold" and isinstance(value, bool):
+        if value:
+            return re.search(r"\b(yes|hold)\b", text) is not None
+        return re.search(r"\b(no|without|don't|do not)\b", text) is not None
+    if key in {"window_start", "window_end", "preferred_time"}:
+        return _TIME_HINT.search(utterance) is not None
+    if isinstance(value, str):
+        tokens = [token for token in re.findall(r"[a-z0-9]+", value.casefold()) if len(token) >= 2]
+        return any(token in text for token in tokens)
+    return False
+
+
+def _failure_prompt(field: str, count: int) -> str:
+    if count >= 2:
+        return _CHOICE.get(field, _CHOICE["scenario"])
+    example = _EXAMPLE.get(field, _EXAMPLE["scenario"])
+    return f"I didn't catch that. {example}"
+
+
+def _progress_speech(
+    scenario: ScenarioType,
+    changed: dict[str, Any],
+    draft: dict[str, Any],
+    budget: Decimal | None,
+    missing: list[str],
+) -> str:
+    ack = _acknowledge(scenario, changed, draft, budget)
+    question = _ask(missing)
+    if ack:
+        return f"{ack} {question}"
+    return question
+
+
+def _acknowledge(
+    scenario: ScenarioType,
+    changed: dict[str, Any],
+    draft: dict[str, Any],
+    budget: Decimal | None,
+) -> str:
+    if scenario == ScenarioType.FOOD_ORDER:
+        return _ack_food(changed, draft, budget)
+    bits: list[str] = []
+    for key, value in changed.items():
+        if key in {"notes", "dietary_note"}:
+            continue
+        bits.append(str(value).replace("_", " "))
+    if not bits:
+        return "Got it." if changed or budget is not None else ""
+    return "Got it — " + ", ".join(bits[:3]) + "."
+
+
+def _ack_food(changed: dict[str, Any], draft: dict[str, Any], budget: Decimal | None) -> str:
+    bits: list[str] = []
+    if any(key in changed for key in ("quantity", "size", "menu_item_id")):
+        quantity = draft.get("quantity")
+        if isinstance(quantity, int):
+            bits.append(spoken_count(quantity))
+        size = draft.get("size")
+        if isinstance(size, str):
+            bits.append(size.lower())
+        item = draft.get("menu_item_id")
+        if item:
+            pizza = MENU_BY_ID.get(str(item))
+            bits.append(pizza.name if pizza else str(item))
+    name = draft.get("customer_name")
+    if "customer_name" in changed and isinstance(name, str):
+        bits.append(name if not bits else f"for {name}")
+    if budget is not None:
+        bits.append(f"budget {format(budget, 'f')} dollars")
+    if not bits:
+        return "Got it."
+    return "Got it — " + " ".join(bits) + "."
+
+
+def _spoken_datetime(text: str, now: datetime) -> str | None:
+    """Interpret a weekday and a clock time as UTC.
+
+    A named US timezone is not converted. The slot stays missing so the caller
+    can give UTC instead of an offset this server would have to guess.
+    """
+    if _UNSUPPORTED_ZONE.search(text):
+        return None
+    lowered = text.casefold().replace(".", "")
+    match = _CLOCK_DIGIT.search(lowered)
+    if match:
+        hour = int(match.group(1))
+        minute = int(match.group(2) or 0)
+        suffix = match.group(3).replace(".", "")
+    else:
+        word = _CLOCK_WORD.search(lowered)
+        if word is None:
+            return None
+        parsed_hour = parse_spoken_integer(word.group(1))
+        if parsed_hour is None:
+            return None
+        hour = parsed_hour
+        minute = 30 if word.group(2) == "thirty" else 15 if word.group(2) == "fifteen" else 0
+        suffix = word.group(3).replace(".", "")
+    if hour < 1 or hour > 12 or minute > 59:
+        return None
+    if suffix == "pm" and hour != 12:
+        hour += 12
+    if suffix == "am" and hour == 12:
+        hour = 0
+    day = None
+    for name, index in _WEEKDAYS.items():
+        if re.search(rf"\b{name}\b", lowered):
+            delta = (index - now.weekday()) % 7
+            day = now.date() + timedelta(days=delta)
+            break
+    if day is None and re.search(r"\btomorrow\b", lowered):
+        day = (now + timedelta(days=1)).date()
+    if day is None and re.search(r"\btoday\b", lowered):
+        day = now.date()
+    if day is None:
+        return None
+    moment = datetime(day.year, day.month, day.day, hour, minute, tzinfo=timezone.utc)
+    return moment.isoformat()

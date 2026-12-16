@@ -38,8 +38,12 @@ class AnthropicIntake:
         self._model = model
         self._max_tokens = max_tokens
         self._client = AsyncAnthropic(api_key=api_key, timeout=timeout_seconds, max_retries=0)
+        self.last_stop_reason: str | None = None
+        self.last_truncated = False
 
     async def stream_text(self, *, system: str, messages: list[dict[str, str]]) -> AsyncIterator[str]:
+        self.last_stop_reason = None
+        self.last_truncated = False
         async with self._client.messages.stream(
             model=self._model,
             max_tokens=self._max_tokens,
@@ -48,6 +52,12 @@ class AnthropicIntake:
         ) as stream:
             async for text in stream.text_stream:
                 yield text
+            final = await stream.get_final_message()
+            reason = getattr(final, "stop_reason", None)
+            self.last_stop_reason = reason if isinstance(reason, str) else None
+            # max_tokens means the JSON object may be cut off. Callers must not
+            # treat a partial object as a successful extraction.
+            self.last_truncated = reason == "max_tokens"
 
 
 class ModelTurnParser:
@@ -119,7 +129,19 @@ def system_prompt() -> str:
         '{"scenario": null, "fields": {}, "missing": []}\n'
         "scenario is null or one of FOOD_ORDER, SUPPORT_INQUIRY, APPOINTMENT_BOOKING, "
         "RESTAURANT_RESERVATION, ITEM_AVAILABILITY. "
-        "fields contains only values the caller stated. Do not invent names, times, or prices. "
+        "fields contains only values the caller stated in this utterance or in recent caller turns "
+        "that are not already known. "
+        "Do not repeat a known field unless the caller said it again or corrected it. "
+        "Do not invent names, times, or prices. If you are unsure, use null. "
+        "Spoken numbers are real values: one is 1, two is 2, thirty dollars is 30. "
+        "Sizes are SMALL, MEDIUM, or LARGE, including phrases like large pizza. "
+        "A correction overwrites that field: no, medium not large sets size to MEDIUM. "
+        "A partial answer fills only the fields that were spoken. "
+        "Datetimes are ISO-8601 with a timezone. The user message includes the current UTC date. "
+        "If the caller gives a weekday and a clock time but no timezone, use UTC. "
+        "If they name a timezone other than UTC, leave that field null. "
+        "SAY acknowledges only what was just heard, in one short sentence, and does not "
+        "ask again for a known field. "
         f"Menu estimates: {menu}. "
         f"Scenarios: {scenarios}"
     )

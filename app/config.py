@@ -37,6 +37,9 @@ class Settings(BaseSettings):
 
     app_env: Literal["local", "test", "production"] = "local"
     log_level: str = "INFO"
+    # Off by default. When true, each voice turn logs the masked transcript,
+    # extracted fields, merged slots, missing fields, and the question spoken.
+    voice_debug: bool = False
     public_base_url: str
     database_url: str
     emergency_outbound_kill_switch: bool
