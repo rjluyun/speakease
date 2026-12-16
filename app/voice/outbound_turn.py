@@ -4,6 +4,8 @@ Haiku may propose fields. This module decides the outcome. Target speech is
 untrusted: it cannot change the approved payload, the budget, the target
 phone, or force ``CONFIRMED``. Numbers, slots, and ticket text are taken from
 the utterance when they appear there, then checked with the scenario registry.
+A plain yes confirms only after the confirmation prompt, once the required
+details are already stored and pass validation.
 """
 
 from __future__ import annotations
@@ -62,6 +64,17 @@ _CONFIRM = re.compile(
     r"|\bin stock\b|\bhold is placed\b|\bwe'll hold\b|\bwe will hold\b",
     re.IGNORECASE,
 )
+# A bare yes is not in ``_CONFIRM``. It matches only when the whole turn is a
+# clear affirmative, after the confirmation prompt. Conditions and questions do not.
+_APOSTROPHE = re.compile(r"[`´’‘]")
+_YES_PUNCT = re.compile(r"[^a-z0-9'\s]+")
+_CLEAR_YES = re.compile(
+    r"(?:(?:uh+|um+|oh+)\s+)?"
+    r"(?:yess*|yeah|yep|yup)"
+    r"(?:\s+(?:yess*|yeah|yep|yup))*"
+    r"(?:(?:\s+please)|(?:\s+correct)|(?:\s+that(?:'s|s|\s+is)\s+(?:correct|right)))?"
+)
+_CONFIRM_ASK = "Say yes if you confirm this test request."
 _NUMBER_WORD = (
     r"(?:a|an|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|"
     r"thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|"
@@ -144,6 +157,7 @@ class OutboundDecision:
     possible_acceptance: bool = False
     slots: dict | None = None
     progress: bool = False
+    awaiting_confirmation: bool = False
 
 
 def outbound_system_prompt(scenario: Scenario) -> str:
@@ -185,8 +199,15 @@ def decide_outbound_turn(
     extraction: dict | None,
     clarified: bool,
     prior_fields: dict | None = None,
+    awaiting_confirmation: bool = False,
 ) -> OutboundDecision:
-    """Classify one target turn. ``payload`` is read and never updated."""
+    """Classify one target turn. ``payload`` is read and never updated.
+
+    A plain yes confirms only when ``awaiting_confirmation`` is true, the
+    required details are already in ``prior_fields``, and those details pass
+    outcome validation. ``awaiting_confirmation`` is true only after this
+    module has asked the target to confirm.
+    """
     scenario = registry.get(scenario_type)
     try:
         typed = scenario.validate_payload(payload, authorized_budget=authorized_budget)
@@ -245,7 +266,13 @@ def decide_outbound_turn(
         _model_fields(scenario, extraction),
     )
     fields = _merge_slots(prior, fresh)
-    if _explicit_confirmation(text):
+    if _explicit_confirmation(text) or _yes_after_confirmation_prompt(
+        scenario_type,
+        text,
+        prior,
+        payload,
+        awaiting_confirmation=awaiting_confirmation,
+    ):
         return _confirm_or_clarify(
             scenario,
             typed=typed,
@@ -340,12 +367,14 @@ def _clarify(
             slots=remembered,
             progress=False,
         )
+    speech = outcome_prompt(scenario_type, remembered, payload or {})
     return OutboundDecision(
         action="clarify",
-        speech=outcome_prompt(scenario_type, remembered, payload or {}),
+        speech=speech,
         possible_acceptance=possible,
         slots=remembered,
         progress=progress,
+        awaiting_confirmation=_CONFIRM_ASK in speech,
     )
 
 
@@ -399,6 +428,34 @@ def _explicit_confirmation(text: str) -> bool:
     if _NOT_CONFIRM.search(text):
         return False
     return _CONFIRM.search(text) is not None
+
+
+def _yes_after_confirmation_prompt(
+    scenario_type: ScenarioType,
+    text: str,
+    prior: dict,
+    payload: dict,
+    *,
+    awaiting_confirmation: bool,
+) -> bool:
+    """True for a clear yes that answers the confirmation prompt.
+
+    The required details must already be stored. A yes spoken with those
+    details, or before the prompt, does not confirm.
+    """
+    if not awaiting_confirmation or not _clear_affirmative(text):
+        return False
+    return missing_outcome_fields(scenario_type, prior, payload) == ["confirmation"]
+
+
+def _clear_affirmative(text: str) -> bool:
+    """True when the whole turn is a plain yes, not a question or a condition."""
+    if "?" in text:
+        return False
+    cleaned = _APOSTROPHE.sub("'", text.casefold())
+    cleaned = _YES_PUNCT.sub(" ", cleaned)
+    cleaned = " ".join(cleaned.split())
+    return _CLEAR_YES.fullmatch(cleaned) is not None
 
 
 def _is_rejection(scanned: str, original: str) -> bool:
@@ -728,8 +785,8 @@ def outcome_prompt(scenario_type: ScenarioType, fields: dict, payload: dict) -> 
     missing = missing_outcome_fields(scenario_type, fields, payload)
     if missing == ["confirmation"]:
         if scenario_type == ScenarioType.FOOD_ORDER:
-            return "I have the total and the ETA. Say yes if you confirm this test request."
-        return "I have those details. Say yes if you confirm this test request."
+            return f"I have the total and the ETA. {_CONFIRM_ASK}"
+        return f"I have those details. {_CONFIRM_ASK}"
     if scenario_type == ScenarioType.FOOD_ORDER:
         if missing == ["eta_minutes"]:
             return "I have the total. What is the ETA in minutes? For example, twenty minutes."
