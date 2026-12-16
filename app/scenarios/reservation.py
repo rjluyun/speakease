@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime
 from decimal import Decimal
 from enum import Enum
 
@@ -21,6 +21,7 @@ from app.scenarios.guards import (
     validate_approved_window,
 )
 from app.scenarios.registry import Scenario, registry
+from app.voice.when import spoken_request_time
 
 _SCENARIO = ScenarioType.RESTAURANT_RESERVATION
 INTAKE_PROMPT = (
@@ -31,8 +32,10 @@ INTAKE_PROMPT = (
     "Seating and a dietary note are optional. Refuse deposits."
 )
 OUTBOUND_PROMPT = (
-    "State the fictional name, party size, and approved window. Ask for a slot inside "
-    "that window for that party size. Refuse deposits and a different party size."
+    "State the fictional name, party size, and the approved time in Dubai time. "
+    "A clear confirmation with no other time accepts that approved time. "
+    "If the employee names a different time, copy only that spoken time. "
+    "Refuse deposits and a different party size."
 )
 
 
@@ -86,29 +89,13 @@ def summarize_outbound(payload: dict, *, authorized_budget: Decimal | None = Non
     del authorized_budget
     name = payload.get("guest_name") or "the caller"
     party = payload.get("party_size", "the approved")
-    start = _spoken_time(payload.get("window_start"))
-    end = _spoken_time(payload.get("window_end"))
+    when = spoken_request_time(payload.get("preferred_time"), payload.get("window_start"))
     seating = payload.get("seating_preference")
     seat = f" Seating preference is {str(seating).lower()}." if seating else ""
     return (
-        f"The approved test request is a table for {party} under {name} between {start} and {end}."
-        f"{seat} Can you confirm that party size and a slot inside the window?"
+        f"The approved test request is a table for {party} under {name} at {when}."
+        f"{seat} Can you confirm that reservation?"
     )
-
-
-def _spoken_time(value: object) -> str:
-    if isinstance(value, datetime):
-        moment = value
-    elif isinstance(value, str):
-        try:
-            moment = datetime.fromisoformat(value)
-        except ValueError:
-            return value
-    else:
-        return "the approved time"
-    if moment.tzinfo is None:
-        return value if isinstance(value, str) else "the approved time"
-    return moment.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
 
 def validate_payload(data: dict, *, authorized_budget: Decimal | None = None) -> RestaurantReservationPayload:

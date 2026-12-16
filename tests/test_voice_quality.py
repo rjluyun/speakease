@@ -592,14 +592,14 @@ _PHRASE_CASES = [
         ScenarioType.APPOINTMENT_BOOKING,
         _APPOINTMENT_PAYLOAD,
         None,
-        "Booked for 3:00 PM.",
+        "Booked for 7 PM.",
         {"consultation_type": "GENERAL_CHECKUP"},
     ),
     _PhraseCase(
         ScenarioType.RESTAURANT_RESERVATION,
         _RESERVATION_PAYLOAD,
         None,
-        "Reserved for 4 people at 3:00 PM.",
+        "Reserved for 4 people at 7 PM.",
         {"party_size": 4},
     ),
     _PhraseCase(
