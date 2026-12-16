@@ -11,6 +11,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import re
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -44,6 +45,7 @@ from app.voice.security import (
     query_has_call_token,
     verify_call_token,
 )
+from app.voice.twiml import OUTBOUND_GREETING
 from app.scenarios import registry
 
 logger = logging.getLogger("speakease.outbound")
@@ -55,6 +57,33 @@ _DURATION_SPEECH = "This test call has reached its time limit, so I'll end it no
 _SILENCE = "The target was silent before accepting."
 _SILENCE_SPEECH = "I haven't heard you, so I'll end this test call. Goodbye."
 _SILENCE_CHECK = "Are you still there? I still need an explicit confirmation within the approved test details."
+
+# A little slower than typical Chirp speech (~150 words per minute). The
+# silence window stays closed at least this long after we send a line, and
+# stays closed while Twilio reports agentSpeaking, so playback is not silence.
+_PLAYBACK_WORDS_PER_SECOND = 2.4
+_PLAYBACK_PAD_SECONDS = 0.3
+_SILENCE_POLL_SECONDS = 0.05
+_MESSAGE_TYPE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,31}$")
+# Info names we may log. The value is never logged: tokensPlayed carries text.
+_INFO_NAMES = frozenset({"agentSpeaking", "clientSpeaking", "configUpdated", "tokensPlayed"})
+
+
+def playback_seconds(text: str) -> float:
+    """Conservative spoken duration for one TTS line. Empty text is zero."""
+    words = [word for word in text.split() if word]
+    if not words:
+        return 0.0
+    return len(words) / _PLAYBACK_WORDS_PER_SECOND + _PLAYBACK_PAD_SECONDS
+
+
+def _safe_message_type(message: object) -> str:
+    if not isinstance(message, dict):
+        return "unknown"
+    kind = message.get("type")
+    if isinstance(kind, str) and _MESSAGE_TYPE.fullmatch(kind):
+        return kind
+    return "unknown"
 
 
 @dataclass
@@ -69,6 +98,12 @@ class OutboundSession:
     generation: int = 0
     socket_id: int = 0
     last_activity: datetime = field(default_factory=clock.utcnow)
+    # Twilio agentSpeaking on. Silence does not accumulate while this is set.
+    speaker_on: bool = False
+    # monotonic time when queued TTS is expected to have finished playing.
+    local_quiet_at: float = 0.0
+    # When the current target-silence window began. None until playback ends.
+    silence_anchor: datetime | None = None
     outcome_fields: dict = field(default_factory=dict)
     turn_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
@@ -102,9 +137,14 @@ class OutboundRelay:
         try:
             raw = await asyncio.wait_for(self.websocket.receive_text(), timeout=5)
             message = json.loads(raw)
-        except (TimeoutError, asyncio.TimeoutError, json.JSONDecodeError, WebSocketDisconnect):
+        except (TimeoutError, asyncio.TimeoutError, WebSocketDisconnect):
             await self._close(1008)
             return
+        except json.JSONDecodeError:
+            logger.info("outbound relay message type=unparsed")
+            await self._close(1008)
+            return
+        self._log_incoming(message)
         if not isinstance(message, dict) or message.get("type") != "setup":
             await self._close(1008)
             return
@@ -141,40 +181,61 @@ class OutboundRelay:
             await self._end_closed()
             return
         await asyncio.to_thread(mark_relay_started, self.factory, call_sid)
+        scenario = registry.get(context.scenario)
+        opening = opening_speech(scenario, context.payload, context.budget)
+        # Arm before the watcher starts. The greeting and the summary play
+        # one after the other; silence begins only after both have had time
+        # to finish. speak() does not arm again, or the hold would double.
+        self._expect_playback(OUTBOUND_GREETING)
+        self._expect_playback(opening)
         silence = asyncio.create_task(self._watch_silence())
         duration = asyncio.create_task(self._watch_duration())
         worker: asyncio.Task | None = None
         try:
-            scenario = registry.get(context.scenario)
-            await self.speak(opening_speech(scenario, context.payload, context.budget), generation=None)
+            await self.speak(opening, generation=None, arm=False)
             self._system = outbound_system_prompt(scenario)
             self._context = context
             while not session.closed:
                 raw = await self.websocket.receive_text()
                 if len(raw) > 8000:
+                    logger.info("outbound relay message type=oversize")
                     continue
                 try:
                     incoming = json.loads(raw)
                 except json.JSONDecodeError:
+                    logger.info("outbound relay message type=unparsed")
                     continue
                 if not isinstance(incoming, dict):
+                    logger.info("outbound relay message type=unknown")
                     continue
-                session.last_activity = clock.utcnow()
-                kind = incoming.get("type")
+                self._log_incoming(incoming)
+                kind = _safe_message_type(incoming)
+                if kind == "info":
+                    self._on_info(incoming)
+                    continue
+                if kind == "error":
+                    logger.warning("outbound relay reported an error")
+                    self._note_target_activity(end_playback=False)
+                    continue
                 if kind == "interrupt":
+                    self._note_target_activity(end_playback=True)
                     session.generation += 1
+                    continue
+                if kind == "dtmf":
+                    self._note_target_activity(end_playback=True)
                     continue
                 if kind == "prompt":
                     spoken = incoming.get("voicePrompt")
                     text = spoken if isinstance(spoken, str) else ""
-                    if incoming.get("last") is False:
+                    partial = incoming.get("last") is False
+                    self._note_target_activity(end_playback=not partial)
+                    if partial:
                         continue
                     session.generation += 1
                     generation = session.generation
                     worker = asyncio.create_task(self._respond(text, generation))
                     continue
-                if kind == "error":
-                    logger.warning("outbound relay reported an error")
+                self._note_target_activity(end_playback=False)
         except WebSocketDisconnect:
             pass
         finally:
@@ -353,15 +414,96 @@ class OutboundRelay:
         await self.speak(speech, generation=None)
         await self._send_end(outcome.value)
 
+    def _expect_playback(self, text: str) -> None:
+        """Hold the silence window until this line has had time to play.
+
+        Lines queue behind audio already armed, matching preemptible false.
+        """
+        session = self.session
+        if session is None:
+            return
+        duration = playback_seconds(text)
+        if duration <= 0:
+            return
+        now = time.monotonic()
+        base = now if session.local_quiet_at <= now else session.local_quiet_at
+        session.local_quiet_at = base + duration
+        session.silence_anchor = None
+
+    def _agent_is_speaking(self, session: OutboundSession) -> bool:
+        if session.speaker_on:
+            return True
+        return time.monotonic() < session.local_quiet_at
+
+    def _note_target_activity(self, *, end_playback: bool) -> None:
+        """The target did something. That is not silence.
+
+        A finished turn or a barge-in stops our playback hold so the next
+        silence window starts from their action. A partial does not: the
+        agent may still be talking, and the window starts when that ends.
+        """
+        session = self.session
+        assert session is not None
+        now = clock.utcnow()
+        session.last_activity = now
+        if end_playback:
+            session.speaker_on = False
+            session.local_quiet_at = time.monotonic()
+            session.silence_anchor = now
+            return
+        session.silence_anchor = None
+
+    def _on_info(self, incoming: dict) -> None:
+        name = incoming.get("name")
+        value = incoming.get("value")
+        if name == "agentSpeaking" and value in {"on", "off"}:
+            session = self.session
+            assert session is not None
+            session.speaker_on = value == "on"
+            if session.speaker_on:
+                session.silence_anchor = None
+            return
+        if name == "clientSpeaking" and value in {"on", "off"}:
+            # Audible target audio is not silence. Leave agent playback alone
+            # so a backchannel during the intro does not start the window.
+            self._note_target_activity(end_playback=False)
+
+    def _log_incoming(self, message: object) -> None:
+        """Log the relay message type only. Never the body, token, or phones."""
+        kind = _safe_message_type(message)
+        name = message.get("name") if isinstance(message, dict) else None
+        if kind == "info" and isinstance(name, str) and name in _INFO_NAMES:
+            logger.info("outbound relay message type=%s name=%s", kind, name)
+            return
+        logger.info("outbound relay message type=%s", kind)
+
     async def _watch_silence(self) -> None:
         session = self.session
         assert session is not None
         while not session.closed:
-            timeout = float(self.settings.inbound_silence_seconds)
-            await asyncio.sleep(timeout)
             if session.closed or session.finalized:
                 return
-            idle = (clock.utcnow() - session.last_activity).total_seconds()
+            if self._agent_is_speaking(session):
+                session.silence_anchor = None
+                remaining = session.local_quiet_at - time.monotonic()
+                if session.speaker_on:
+                    pause = _SILENCE_POLL_SECONDS
+                else:
+                    pause = max(0.01, min(_SILENCE_POLL_SECONDS, remaining))
+                await asyncio.sleep(pause)
+                continue
+            if session.silence_anchor is None:
+                session.silence_anchor = clock.utcnow()
+            timeout = float(self.settings.inbound_silence_seconds)
+            idle = (clock.utcnow() - session.silence_anchor).total_seconds()
+            if idle + 0.01 < timeout:
+                await asyncio.sleep(min(_SILENCE_POLL_SECONDS, max(0.01, timeout - idle)))
+                continue
+            if self._agent_is_speaking(session) or session.closed or session.finalized:
+                continue
+            if session.silence_anchor is None:
+                continue
+            idle = (clock.utcnow() - session.silence_anchor).total_seconds()
             if idle + 0.01 < timeout:
                 continue
             if session.possible_acceptance or session.silence_prompts_sent >= self.settings.inbound_silence_prompts:
@@ -374,7 +516,7 @@ class OutboundRelay:
                 )
                 return
             session.silence_prompts_sent += 1
-            session.last_activity = clock.utcnow()
+            session.silence_anchor = None
             await self.speak(_SILENCE_CHECK, generation=None)
 
     async def _watch_duration(self) -> None:
@@ -400,11 +542,13 @@ class OutboundRelay:
         elapsed = await asyncio.to_thread(elapsed_outbound_seconds, self.factory, session.call_sid)
         return elapsed >= self.settings.max_call_duration_seconds
 
-    async def speak(self, text: str, *, generation: int | None) -> None:
+    async def speak(self, text: str, *, generation: int | None, arm: bool = True) -> None:
         session = self.session
         words = [word for word in text.split(" ") if word]
         if not words:
             return
+        if arm:
+            self._expect_playback(text)
         async with self.lock:
             for index, word in enumerate(words):
                 if session is not None and generation is not None and session.generation != generation:

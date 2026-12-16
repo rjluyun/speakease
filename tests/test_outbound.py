@@ -29,8 +29,16 @@ from app.scenarios import registry
 from app.seed import seed_test_targets
 from app.voice.outbound_service import process_next_outbound, recover_interrupted_outbound
 from app.voice.service import STALE_INBOUND_MARGIN_SECONDS
+from app.voice.outbound_turn import opening_speech
 from app.voice.security import OUTBOUND_TOKEN_PURPOSE, issue_call_token, verify_call_token
-from app.voice.twiml import OUTBOUND_RELAY_PATH, OUTBOUND_STATUS_PATH, OUTBOUND_TWIML_PATH
+from app.voice.twiml import (
+    OUTBOUND_GREETING,
+    OUTBOUND_RELAY_PATH,
+    OUTBOUND_STATUS_PATH,
+    OUTBOUND_TWIML_PATH,
+    conversation_relay_twiml,
+    outbound_conversation_relay_twiml,
+)
 from app.worker import OutboundWorker
 from tests.voice_fakes import ScriptedModel
 
@@ -406,8 +414,9 @@ def test_explicit_confirmation_within_bounds(outbound, case: ConfirmedCase) -> N
     with client.websocket_connect(OUTBOUND_RELAY_PATH) as ws:
         _setup(ws, call_sid, token)
         opening = _speech(_collect(ws))
-        assert "automated AI" in opening
-        assert "simulated test" in opening
+        assert "automated AI" not in opening
+        assert "simulated test call" not in opening
+        assert "approved test" in opening
         assert case.snippet in opening
         assert PHONE not in opening
         if case.scenario == ScenarioType.FOOD_ORDER:
@@ -1177,3 +1186,154 @@ def test_outbound_keeps_a_total_and_does_not_treat_no_problem_as_a_refusal(outbo
     assert request.request_payload == payload
     assert request.outcome_details["confirmed_total"] == "18.00"
     assert request.outcome_details["eta_minutes"] == 20
+
+
+def test_outbound_disclosure_is_spoken_once() -> None:
+    """The target hears the AI disclosure once, in TwiML, on every scenario."""
+    marker = "This is SpeakEase, an automated AI making a simulated test call."
+    notice = "This is not a real order, booking, payment, or medical inquiry."
+    assert marker in OUTBOUND_GREETING
+    assert notice in OUTBOUND_GREETING
+    xml = outbound_conversation_relay_twiml(public_base_url="https://speakease.example.com", token="token")
+    inbound = conversation_relay_twiml(public_base_url="https://speakease.example.com", token="token")
+    assert xml.count(marker) == 1
+    assert xml.count(notice) == 1
+    assert 'events="speaker-events"' in xml
+    assert 'events="speaker-events"' not in inbound
+    for case in CONFIRMED_CASES:
+        speech = opening_speech(registry.get(case.scenario), case.payload, case.budget)
+        assert marker not in speech
+        assert notice not in speech
+        assert case.snippet in speech
+        combined = xml + "\n" + speech
+        assert combined.count(marker) == 1
+        assert combined.count(notice) == 1
+
+
+def _silence_settings():
+    settings = app.state.settings
+    saved = (settings.inbound_silence_seconds, settings.inbound_silence_prompts)
+    settings.inbound_silence_seconds = 0.05
+    settings.inbound_silence_prompts = 1
+    return saved
+
+
+def _restore_silence(saved: tuple[float, int]) -> None:
+    settings = app.state.settings
+    settings.inbound_silence_seconds, settings.inbound_silence_prompts = saved
+
+
+def test_silence_waits_until_opening_playback_then_ends_a_silent_target(outbound, monkeypatch) -> None:
+    """A target who waits through the intro is not treated as already silent."""
+    monkeypatch.setattr("app.voice.outbound_relay.playback_seconds", lambda _text: 0.8)
+    client, dialer, _model = outbound
+    request_id, _payload = _store_request(CONFIRMED_CASES[0])
+    _dial(dialer)
+    call_sid = "CA" + f"{1:032x}"
+    opened = _post_twiml(client, _answered_form(call_sid))
+    saved = _silence_settings()
+    try:
+        with client.websocket_connect(OUTBOUND_RELAY_PATH) as ws:
+            _setup(ws, call_sid, _token(opened.text))
+            opening = _speech(_collect(ws))
+            assert "Are you still there?" not in opening
+            assert "automated AI" not in opening
+            # One playback unit is 0.8s. Greeting and summary are armed back to
+            # back, so a single unit has already expired and both together have not.
+            time.sleep(1.1)
+            session = app.state.outbound_sessions[call_sid]
+            assert session.silence_prompts_sent == 0
+            assert session.finalized is False
+            heard = _speech(_collect(ws))
+            assert heard.count("Are you still there?") == 1
+            assert "I haven't heard you" not in heard
+            ending = _collect(ws, until="end")
+            assert "I haven't heard you" in _speech(ending)
+            assert any(message.get("type") == "end" for message in ending)
+    finally:
+        _restore_silence(saved)
+    request = _load_request(request_id)
+    assert request.request_status == RequestStatus.COMPLETED
+    assert request.outcome == Outcome.UNSUCCESSFUL
+    assert request.failure_reason == "The target was silent before accepting."
+    _assert_completed_outbound_enqueued_one_callback(request_id)
+
+
+def test_agent_speaking_pauses_the_silence_timer(outbound, monkeypatch) -> None:
+    """Silence does not run while Twilio says the agent is still speaking."""
+    monkeypatch.setattr("app.voice.outbound_relay.playback_seconds", lambda _text: 0.8)
+    client, dialer, _model = outbound
+    request_id, _payload = _store_request(CONFIRMED_CASES[0])
+    _dial(dialer)
+    call_sid = "CA" + f"{1:032x}"
+    opened = _post_twiml(client, _answered_form(call_sid))
+    saved = _silence_settings()
+    try:
+        with client.websocket_connect(OUTBOUND_RELAY_PATH) as ws:
+            _setup(ws, call_sid, _token(opened.text))
+            _collect(ws)
+            ws.send_json({"type": "info", "name": "agentSpeaking", "value": "on"})
+            # Longer than the armed intro plus one silence window. The call
+            # must still be open because the agent has not stopped speaking.
+            time.sleep(1.9)
+            session = app.state.outbound_sessions[call_sid]
+            assert session.silence_prompts_sent == 0
+            assert session.finalized is False
+            assert _load_request(request_id).outcome is None
+            ws.send_json({"type": "info", "name": "agentSpeaking", "value": "off"})
+            heard = _speech(_collect(ws))
+            assert "Are you still there?" in heard
+            ending = _collect(ws, until="end")
+            assert "I haven't heard you" in _speech(ending)
+            assert any(message.get("type") == "end" for message in ending)
+    finally:
+        _restore_silence(saved)
+    request = _load_request(request_id)
+    assert request.outcome == Outcome.UNSUCCESSFUL
+    assert request.failure_reason == "The target was silent before accepting."
+
+
+def test_outbound_logs_relay_message_types_without_transcript(outbound, caplog) -> None:
+    client, dialer, model = outbound
+    model.scripts.append(_reply({}, intent="unclear", explicit=False))
+    _store_request(CONFIRMED_CASES[0])
+    _dial(dialer)
+    call_sid = "CA" + f"{1:032x}"
+    opened = _post_twiml(client, _answered_form(call_sid))
+    token = _token(opened.text)
+    secret = "sk-ant-live-secret-transcript eighteen dollars exactly"
+    outbound_log = logging.getLogger("speakease.outbound")
+    previous = outbound_log.level
+    outbound_log.addHandler(caplog.handler)
+    outbound_log.setLevel(logging.INFO)
+    try:
+        with client.websocket_connect(OUTBOUND_RELAY_PATH) as ws:
+            _setup(ws, call_sid, token)
+            _collect(ws)
+            ws.send_json({"type": "prompt", "voicePrompt": secret, "lang": "en-US", "last": True})
+            ws.send_json(
+                {
+                    "type": "interrupt",
+                    "utteranceUntilInterrupt": secret,
+                    "durationUntilInterruptMs": 120,
+                }
+            )
+            ws.send_json({"type": "dtmf", "digit": "5"})
+            ws.send_json({"type": "info", "name": "tokensPlayed", "value": secret})
+            ws.send_json({"type": "info", "name": "agentSpeaking", "value": "off"})
+            time.sleep(0.2)
+    finally:
+        outbound_log.removeHandler(caplog.handler)
+        outbound_log.setLevel(previous)
+    logged = caplog.text
+    assert "outbound relay message type=setup" in logged
+    assert "outbound relay message type=prompt" in logged
+    assert "outbound relay message type=interrupt" in logged
+    assert "outbound relay message type=dtmf" in logged
+    assert "outbound relay message type=info name=tokensPlayed" in logged
+    assert "outbound relay message type=info name=agentSpeaking" in logged
+    assert secret not in logged
+    assert PHONE not in logged
+    assert CUSTOMER not in logged
+    assert TWILIO_FROM not in logged
+    assert token not in logged
