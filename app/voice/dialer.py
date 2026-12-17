@@ -35,8 +35,9 @@ class CallDialer(Protocol):
 class TwilioDialer:
     """Places one call with the Calls API. Recording stays off.
 
-    ``machine_detection="Enable"`` asks Twilio to include ``AnsweredBy`` on the
-    TwiML request so an answering machine never reaches ConversationRelay.
+    ``machine_detection="Enable"`` with ``async_amd`` false asks Twilio to
+    include ``AnsweredBy`` on the TwiML request. The target leg still connects
+    a ``machine_*`` result to ConversationRelay; only ``fax`` is hung up.
     ``timeout`` is how long Twilio rings before ``no-answer``. ``time_limit``
     caps the connected call.
     """
@@ -72,6 +73,9 @@ class TwilioDialer:
             timeout=timeout_seconds,
             time_limit=time_limit_seconds,
             machine_detection=machine_detection,
+            # Synchronous AMD so AnsweredBy is on this TwiML request. Async AMD
+            # would fetch TwiML before the result and hide fax from this check.
+            async_amd=False,
             record=False,
         )
         sid = getattr(call, "sid", None)

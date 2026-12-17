@@ -955,6 +955,7 @@ def test_twilio_dialer_passes_machine_detection_and_does_not_record(monkeypatch:
         assert sid.startswith("CA")
         assert created["to"] == CUSTOMER
         assert created["machine_detection"] == "DetectMessageEnd"
+        assert created["async_amd"] is False
         assert created["record"] is False
         assert created["time_limit"] == 60
         assert "url" in created

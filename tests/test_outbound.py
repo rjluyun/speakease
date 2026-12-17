@@ -219,6 +219,7 @@ def outbound():
         "daily": settings.daily_request_cap,
         "duration": settings.max_call_duration_seconds,
         "silence": settings.inbound_silence_seconds,
+        "grace": settings.silence_grace_seconds,
         "poll": settings.outbound_poll_seconds,
     }
     settings.emergency_outbound_kill_switch = False
@@ -250,6 +251,7 @@ def outbound():
     settings.daily_request_cap = saved["daily"]
     settings.max_call_duration_seconds = saved["duration"]
     settings.inbound_silence_seconds = saved["silence"]
+    settings.silence_grace_seconds = saved["grace"]
     settings.outbound_poll_seconds = saved["poll"]
     Base.metadata.drop_all(app.state.engine)
 
@@ -892,26 +894,149 @@ def test_stale_inbound_row_does_not_block_the_outbound_cap(outbound) -> None:
     assert _load_request(request_id).request_status == RequestStatus.CALLING_TARGET
 
 
-def test_voicemail_does_not_open_the_relay(outbound) -> None:
+@pytest.mark.parametrize(
+    "answered_by",
+    [
+        "machine_start",
+        "machine_end_beep",
+        "machine_end_silence",
+        "machine_end_other",
+        "human",
+        "unknown",
+    ],
+)
+def test_target_answered_by_machine_connects_like_a_human(outbound, answered_by: str) -> None:
+    """machine_* is not a hangup. AMD on the test route is not that reliable."""
     client, dialer, _model = outbound
     request_id, _payload = _store_request(CONFIRMED_CASES[0])
     _dial(dialer)
     call_sid = "CA" + f"{1:032x}"
-    form = _answered_form(call_sid, AnsweredBy="machine_start")
+    form = _answered_form(call_sid, AnsweredBy=answered_by, MachineDetectionDuration="11000")
+    response = _post_twiml(client, form)
+    assert response.status_code == 200
+    assert "ConversationRelay" in response.text
+    assert "<Hangup" not in response.text
+    request = _load_request(request_id)
+    assert request.request_status == RequestStatus.CALLING_TARGET
+    assert request.outcome is None
+    assert len(dialer.calls) == 1
+
+
+def test_machine_start_target_call_connects_to_the_ai(outbound) -> None:
+    client, dialer, model = outbound
+    request_id, _payload = _store_request(CONFIRMED_CASES[0])
+    _dial(dialer)
+    call_sid = "CA" + f"{1:032x}"
+    opened = _post_twiml(client, _answered_form(call_sid, AnsweredBy="machine_start", MachineDetectionDuration="9000"))
+    assert "ConversationRelay" in opened.text
+    with client.websocket_connect(OUTBOUND_RELAY_PATH) as ws:
+        _setup(ws, call_sid, _token(opened.text))
+        opening = _speech(_collect(ws))
+        assert "approved test" in opening
+        assert "Are you still there?" not in opening
+        assert _load_request(request_id).outcome is None
+        assert _load_request(request_id).request_status == RequestStatus.CALLING_TARGET
+    assert model.calls == 0
+    assert len(dialer.calls) == 1
+    request = _load_request(request_id)
+    assert "answering machine" not in (request.failure_reason or "")
+    assert "fax" not in (request.failure_reason or "").lower()
+    assert process_next_outbound(app.state.settings, app.state.session_factory, dialer) == "idle"
+
+
+def test_fax_still_hangs_up_without_a_redial(outbound) -> None:
+    client, dialer, _model = outbound
+    request_id, _payload = _store_request(CONFIRMED_CASES[0])
+    _dial(dialer)
+    call_sid = "CA" + f"{1:032x}"
+    form = _answered_form(call_sid, AnsweredBy="fax", MachineDetectionDuration="2000")
     response = _post_twiml(client, form)
     assert response.status_code == 200
     assert "ConversationRelay" not in response.text
     assert "<Hangup" in response.text
     request = _load_request(request_id)
     assert request.outcome == Outcome.UNSUCCESSFUL
-    assert "answering machine" in (request.failure_reason or "")
+    assert "fax" in (request.failure_reason or "").lower()
     duplicate = _post_status(
         client,
         {"CallSid": call_sid, "CallStatus": "completed", "CallDuration": "3"},
     )
     assert duplicate.status_code == 200
     assert _load_request(request_id).outcome == Outcome.UNSUCCESSFUL
+    assert len(dialer.calls) == 1
+    assert process_next_outbound(app.state.settings, app.state.session_factory, dialer) == "idle"
     _assert_completed_outbound_enqueued_one_callback(request_id)
+
+
+def test_amd_log_masks_numbers_and_records_answered_by(outbound) -> None:
+    client, dialer, _model = outbound
+    _store_request(CONFIRMED_CASES[0])
+    _dial(dialer)
+    call_sid = "CA" + f"{1:032x}"
+    bag: list[str] = []
+
+    class _Capture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            bag.append(record.getMessage())
+
+    handler = _Capture()
+    logger = logging.getLogger("speakease.outbound")
+    logger.addHandler(handler)
+    try:
+        form = _answered_form(call_sid, AnsweredBy="machine_start", MachineDetectionDuration="12500")
+        _post_twiml(client, form)
+    finally:
+        logger.removeHandler(handler)
+    text = "\n".join(bag)
+    assert "answered_by=machine_start" in text
+    assert "machine_detection_duration=12500" in text
+    assert "+155****0100" in text
+    assert "+155****0199" in text
+    assert PHONE not in text
+    assert TWILIO_FROM not in text
+    assert CUSTOMER not in text
+
+
+def test_first_voicemail_greeting_ends_unsuccessful_without_a_redial(outbound) -> None:
+    client, dialer, model = outbound
+    request_id, _payload = _store_request(CONFIRMED_CASES[0])
+    _dial(dialer)
+    call_sid = "CA" + f"{1:032x}"
+    opened = _post_twiml(client, _answered_form(call_sid, AnsweredBy="machine_end_beep"))
+    with client.websocket_connect(OUTBOUND_RELAY_PATH) as ws:
+        _setup(ws, call_sid, _token(opened.text))
+        _collect(ws)
+        _prompt(ws, "Please leave a message after the beep. We are not available.")
+        heard = _speech(_collect(ws, until="end"))
+    assert "I'll end this test call" in heard
+    assert model.calls == 0
+    request = _load_request(request_id)
+    assert request.outcome == Outcome.UNSUCCESSFUL
+    assert "answering machine" in (request.failure_reason or "")
+    assert len(dialer.calls) == 1
+    _assert_completed_outbound_enqueued_one_callback(request_id)
+
+
+def test_voicemail_phrase_after_a_human_reply_is_not_a_machine(outbound) -> None:
+    client, dialer, model = outbound
+    model.scripts.append(_reply({}, intent="unclear", explicit=False))
+    model.scripts.append(_reply({}, intent="unclear", explicit=False))
+    request_id, _payload = _store_request(CONFIRMED_CASES[0])
+    _dial(dialer)
+    call_sid = "CA" + f"{1:032x}"
+    opened = _post_twiml(client, _answered_form(call_sid, AnsweredBy="human"))
+    with client.websocket_connect(OUTBOUND_RELAY_PATH) as ws:
+        _setup(ws, call_sid, _token(opened.text))
+        _collect(ws)
+        _prompt(ws, "Hello, this is the test desk.")
+        first = _speech(_collect(ws))
+        _prompt(ws, "That item is not available today.")
+        second = _speech(_collect(ws, until="end"))
+    assert "I'll end this test call" not in first
+    assert "I'll end this test call" not in second
+    assert model.calls == 2
+    assert "answering machine" not in (_load_request(request_id).failure_reason or "")
+    assert len(dialer.calls) == 1
 
 
 def test_inbound_token_and_query_token_are_rejected(outbound) -> None:
@@ -1309,7 +1434,7 @@ def test_outbound_disclosure_is_spoken_once() -> None:
     assert xml.count(marker) == 1
     assert xml.count(notice) == 1
     assert 'events="speaker-events"' in xml
-    assert 'events="speaker-events"' not in inbound
+    assert 'events="speaker-events"' in inbound
     for case in CONFIRMED_CASES:
         speech = opening_speech(registry.get(case.scenario), case.payload, case.budget)
         assert marker not in speech
@@ -1322,20 +1447,29 @@ def test_outbound_disclosure_is_spoken_once() -> None:
 
 def _silence_settings():
     settings = app.state.settings
-    saved = (settings.inbound_silence_seconds, settings.inbound_silence_prompts)
+    saved = (
+        settings.inbound_silence_seconds,
+        settings.inbound_silence_prompts,
+        settings.silence_grace_seconds,
+    )
     settings.inbound_silence_seconds = 0.05
     settings.inbound_silence_prompts = 1
+    settings.silence_grace_seconds = 0.05
     return saved
 
 
-def _restore_silence(saved: tuple[float, int]) -> None:
+def _restore_silence(saved: tuple[float, int, float]) -> None:
     settings = app.state.settings
-    settings.inbound_silence_seconds, settings.inbound_silence_prompts = saved
+    (
+        settings.inbound_silence_seconds,
+        settings.inbound_silence_prompts,
+        settings.silence_grace_seconds,
+    ) = saved
 
 
 def test_silence_waits_until_opening_playback_then_ends_a_silent_target(outbound, monkeypatch) -> None:
     """A target who waits through the intro is not treated as already silent."""
-    monkeypatch.setattr("app.voice.outbound_relay.playback_seconds", lambda _text: 0.8)
+    monkeypatch.setattr("app.voice.silence.playback_seconds", lambda _text: 0.8)
     client, dialer, _model = outbound
     request_id, _payload = _store_request(CONFIRMED_CASES[0])
     _dial(dialer)
@@ -1371,7 +1505,7 @@ def test_silence_waits_until_opening_playback_then_ends_a_silent_target(outbound
 
 def test_agent_speaking_pauses_the_silence_timer(outbound, monkeypatch) -> None:
     """Silence does not run while Twilio says the agent is still speaking."""
-    monkeypatch.setattr("app.voice.outbound_relay.playback_seconds", lambda _text: 0.8)
+    monkeypatch.setattr("app.voice.silence.playback_seconds", lambda _text: 0.8)
     client, dialer, _model = outbound
     request_id, _payload = _store_request(CONFIRMED_CASES[0])
     _dial(dialer)
@@ -1401,6 +1535,88 @@ def test_agent_speaking_pauses_the_silence_timer(outbound, monkeypatch) -> None:
     request = _load_request(request_id)
     assert request.outcome == Outcome.UNSUCCESSFUL
     assert request.failure_reason == "The target was silent before accepting."
+
+
+def test_outbound_playback_longer_than_estimated_holds_the_check(outbound, monkeypatch) -> None:
+    """Speaker-on past the word estimate is still speech, not silence."""
+    monkeypatch.setattr("app.voice.silence.playback_seconds", lambda _text: 0.25)
+    client, dialer, _model = outbound
+    request_id, _payload = _store_request(CONFIRMED_CASES[0])
+    _dial(dialer)
+    call_sid = "CA" + f"{1:032x}"
+    opened = _post_twiml(client, _answered_form(call_sid))
+    saved = _silence_settings()
+    try:
+        with client.websocket_connect(OUTBOUND_RELAY_PATH) as ws:
+            _setup(ws, call_sid, _token(opened.text))
+            ws.send_json({"type": "info", "name": "agentSpeaking", "value": "on"})
+            opening = _speech(_collect(ws))
+            assert "Are you still there?" not in opening
+            # Greeting and summary are 0.25s each. Grace and the window are
+            # 0.05s. This wait is past that whole estimate.
+            time.sleep(1.1)
+            session = app.state.outbound_sessions[call_sid]
+            assert session.silence_prompts_sent == 0
+            assert session.finalized is False
+            assert session.silence.speaker_on is True
+            ws.send_json({"type": "info", "name": "agentSpeaking", "value": "off"})
+            heard = _speech(_collect(ws))
+            assert heard.count("Are you still there?") == 1
+            ending = _collect(ws, until="end")
+            assert "Are you still there?" not in _speech(ending)
+            assert "I haven't heard you" in _speech(ending)
+    finally:
+        _restore_silence(saved)
+    assert _load_request(request_id).failure_reason == "The target was silent before accepting."
+
+
+def test_speaker_stop_restarts_the_silence_window(outbound, monkeypatch) -> None:
+    """speaker-stop throws away a countdown the short estimate already started."""
+    monkeypatch.setattr("app.voice.silence.playback_seconds", lambda _text: 0.15)
+    client, dialer, _model = outbound
+    request_id, _payload = _store_request(CONFIRMED_CASES[0])
+    _dial(dialer)
+    call_sid = "CA" + f"{1:032x}"
+    opened = _post_twiml(client, _answered_form(call_sid))
+    settings = app.state.settings
+    saved = (
+        settings.inbound_silence_seconds,
+        settings.inbound_silence_prompts,
+        settings.silence_grace_seconds,
+    )
+    settings.inbound_silence_seconds = 0.7
+    settings.inbound_silence_prompts = 1
+    settings.silence_grace_seconds = 0.35
+    try:
+        with client.websocket_connect(OUTBOUND_RELAY_PATH) as ws:
+            _setup(ws, call_sid, _token(opened.text))
+            _collect(ws)
+            session = app.state.outbound_sessions[call_sid]
+            deadline = time.time() + 2
+            while session.silence.silence_anchor is None and time.time() < deadline:
+                time.sleep(0.02)
+            assert session.silence.silence_anchor is not None
+            assert session.silence_prompts_sent == 0
+            # Still inside the window the estimate opened.
+            time.sleep(0.4)
+            assert session.silence_prompts_sent == 0
+            ws.send_json({"type": "info", "name": "agentSpeaking", "value": "off"})
+            # The old window had about 0.3s left. Grace plus a fresh window is 1.05s.
+            time.sleep(0.55)
+            assert session.silence_prompts_sent == 0
+            assert session.finalized is False
+            heard = _speech(_collect(ws))
+            assert heard.count("Are you still there?") == 1
+            ending = _collect(ws, until="end")
+            assert "Are you still there?" not in _speech(ending)
+            assert "I haven't heard you" in _speech(ending)
+    finally:
+        (
+            settings.inbound_silence_seconds,
+            settings.inbound_silence_prompts,
+            settings.silence_grace_seconds,
+        ) = saved
+    assert _load_request(request_id).failure_reason == "The target was silent before accepting."
 
 
 def test_outbound_logs_relay_message_types_without_transcript(outbound, caplog) -> None:

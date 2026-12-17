@@ -63,6 +63,9 @@ class Settings(BaseSettings):
     ws_token_ttl_seconds: int = Field(default=120, ge=30, le=300)
     inbound_silence_seconds: float = Field(default=15.0, ge=5.0, le=60.0)
     inbound_silence_prompts: int = Field(default=1, ge=0, le=2)
+    # Extra wait after the agent stops speaking, before the silence window.
+    # The countdown does not run during generation or playback.
+    silence_grace_seconds: float = Field(default=3.0, ge=0.0, le=30.0)
     # How often the in-process worker looks for a due TARGET_OUTBOUND job.
     outbound_poll_seconds: float = Field(default=2.0, ge=0.2, le=120.0)
     # Twilio ring timeout. Busy, no-answer, failed, and canceled arrive as status callbacks.
