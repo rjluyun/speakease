@@ -84,6 +84,8 @@ def conversation_relay_twiml(*, public_base_url: str, token: str) -> str:
         "<ConversationRelay "
         f"url={quoteattr(url)} "
         f"welcomeGreeting={quoteattr(DISCLOSURE)} "
+        # speaker-events reports agentSpeaking on/off so silence starts after playback.
+        'events="speaker-events" '
         f"{_RELAY_SPEECH}"
         f"hints={quoteattr(_HINTS)}>"
         f"<Parameter name=\"callToken\" value={quoteattr(token)}/>"

@@ -130,6 +130,7 @@ def voice():
         "duration": settings.max_call_duration_seconds,
         "silence": settings.inbound_silence_seconds,
         "prompts": settings.inbound_silence_prompts,
+        "grace": settings.silence_grace_seconds,
         "base": settings.public_base_url,
         "kill": settings.emergency_outbound_kill_switch,
         "worker": settings.outbound_worker_enabled,
@@ -160,6 +161,7 @@ def voice():
         settings.max_call_duration_seconds = saved["duration"]
         settings.inbound_silence_seconds = saved["silence"]
         settings.inbound_silence_prompts = saved["prompts"]
+        settings.silence_grace_seconds = saved["grace"]
         settings.public_base_url = saved["base"]
         settings.emergency_outbound_kill_switch = saved["kill"]
         settings.outbound_worker_enabled = saved["worker"]
@@ -664,9 +666,11 @@ def test_max_duration_ends_the_call_without_a_job(voice) -> None:
     assert _jobs(request.request_id) == []
 
 
-def test_silence_ends_the_call_without_a_job(voice) -> None:
+def test_silence_ends_the_call_without_a_job(voice, monkeypatch) -> None:
+    monkeypatch.setattr("app.voice.silence.playback_seconds", lambda _text: 0.05)
     client, _model = voice
     app.state.settings.inbound_silence_seconds = 0.05
+    app.state.settings.silence_grace_seconds = 0.05
     call_sid = _sid(37)
     opened = _post(client, _form(call_sid))
     with client.websocket_connect("/twilio/conversation-relay") as ws:
@@ -683,6 +687,73 @@ def test_silence_ends_the_call_without_a_job(voice) -> None:
     assert request.request_status == RequestStatus.INCOMPLETE
     assert request.failure_reason == "Caller was silent before approval"
     assert _jobs(request.request_id) == []
+
+
+def test_silent_inbound_waits_until_greeting_grace_and_window(voice, monkeypatch) -> None:
+    """A silent caller is not checked during the welcome greeting."""
+    monkeypatch.setattr("app.voice.silence.playback_seconds", lambda _text: 0.8)
+    client, _model = voice
+    settings = app.state.settings
+    settings.silence_grace_seconds = 0.3
+    settings.inbound_silence_seconds = 0.3
+    settings.inbound_silence_prompts = 1
+    call_sid = _sid(91)
+    opened = _post(client, _form(call_sid))
+    with client.websocket_connect("/twilio/conversation-relay") as ws:
+        _setup(ws, call_sid, _token(opened.text))
+        deadline = time.time() + 2
+        while call_sid not in app.state.inbound_sessions and time.time() < deadline:
+            time.sleep(0.02)
+        session = app.state.inbound_sessions[call_sid]
+        # Past the silence window alone, still inside the 0.8s greeting.
+        time.sleep(0.5)
+        assert session.silence_prompts_sent == 0
+        # Greeting ends at 0.8s, grace at 1.1s, the check at 1.4s.
+        time.sleep(0.55)
+        assert session.silence_prompts_sent == 0
+        heard = _speech(_collect(ws))
+        assert heard.count("Are you still there?") == 1
+        ending = _collect(ws, until="end")
+        assert "Are you still there?" not in _speech(ending)
+        assert "will not place" in _speech(ending).lower()
+    request = _request_for(call_sid)
+    assert request.request_status == RequestStatus.INCOMPLETE
+    assert request.failure_reason == "Caller was silent before approval"
+    assert _jobs(request.request_id) == []
+
+
+def test_silence_stays_paused_while_the_model_is_generating(voice, monkeypatch) -> None:
+    monkeypatch.setattr("app.voice.silence.playback_seconds", lambda _text: 0.05)
+    client, _model = voice
+    settings = app.state.settings
+    settings.inbound_silence_seconds = 0.1
+    settings.silence_grace_seconds = 0.05
+
+    class _Gate:
+        def __init__(self) -> None:
+            self.started = threading.Event()
+            self.release = threading.Event()
+
+        async def stream_text(self, *, system: str, messages: list[dict[str, str]]):
+            self.started.set()
+            await asyncio.to_thread(self.release.wait, 2)
+            yield _model_reply("FOOD_ORDER", {})
+
+    gate = _Gate()
+    app.state.intake_model = gate
+    call_sid = _sid(92)
+    opened = _post(client, _form(call_sid))
+    with client.websocket_connect("/twilio/conversation-relay") as ws:
+        _setup(ws, call_sid, _token(opened.text))
+        _prompt(ws, "I would like to order a pizza.")
+        assert gate.started.wait(2)
+        time.sleep(0.5)
+        session = app.state.inbound_sessions[call_sid]
+        assert session.silence_prompts_sent == 0
+        gate.release.set()
+        heard = _speech(_collect(ws))
+        assert "Are you still there?" not in heard
+        assert heard
 
 
 def test_interrupt_drops_the_in_flight_reply(voice) -> None:

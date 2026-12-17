@@ -25,7 +25,7 @@ alembic upgrade head && python -m app.seed && uvicorn app.main:app --host 0.0.0.
 
 `alembic upgrade head` runs on every boot. Render's pre-deploy command is documented for paid web services, private services, and background workers ([pre-deploy command](https://render.com/docs/deploys#pre-deploy-command), retrieved 14 Dec 2026). The blueprint stays on `plan: free`, so migrations stay in the start command, which runs on the free plan and on a paid plan. After you move the service to an always-on plan, you can move `alembic upgrade head` to `preDeployCommand` so a failed migration does not replace the running process. Leave `python -m app.seed` in the start command. The seed upserts one active allowlisted test target per scenario from the environment.
 
-`GET /health` returns `{"status":"ok","version":"<app version>"}` and does not query the database. The current package version is `0.6.0`. Render treats any HTTP `2xx` or `3xx` within five seconds as healthy ([health checks](https://render.com/docs/health-checks), retrieved 14 Dec 2026). If migrations fail, the process never listens, and the deploy does not go live.
+`GET /health` returns `{"status":"ok","version":"<app version>"}` and does not query the database. The current package version is `0.6.1`. Render treats any HTTP `2xx` or `3xx` within five seconds as healthy ([health checks](https://render.com/docs/health-checks), retrieved 14 Dec 2026). If migrations fail, the process never listens, and the deploy does not go live.
 
 `DATABASE_URL` is wired with `fromDatabase` `connectionString` (the internal URL). The app rewrites `postgres://` and `postgresql://` to `postgresql+psycopg://`.
 
@@ -125,8 +125,9 @@ The process boots when these are unset so `/health` can pass. Voice webhooks the
 | Variable | Default | Blueprint | Constraints | Purpose |
 | --- | --- | --- | --- | --- |
 | `WS_TOKEN_TTL_SECONDS` | `120` | `120` | Integer 30–300. | Lifetime of a `callToken`. The token is also single-use. |
-| `INBOUND_SILENCE_SECONDS` | `15` | `15` | Number 5–60. | Silence before a check-in. Also used on the outbound leg. |
-| `INBOUND_SILENCE_PROMPTS` | `1` | `1` | Integer 0–2. | Check-ins before the call ends without approval. |
+| `INBOUND_SILENCE_SECONDS` | `15` | `15` | Number 5–60. | Silence before one check-in, counted only after the agent stops speaking. Also used on the outbound leg. |
+| `SILENCE_GRACE_SECONDS` | `3` | `3` | Number 0–30. | Extra wait after playback ends, before that silence window. |
+| `INBOUND_SILENCE_PROMPTS` | `1` | `1` | Integer 0–2. | Check-ins before the call ends without approval. One is the default. |
 | `OUTBOUND_POLL_SECONDS` | `2` | `2` | Number 0.2–120. | How often the worker looks for a due job. |
 | `OUTBOUND_RING_TIMEOUT_SECONDS` | `20` | `20` | Integer 5–600. | Twilio ring timeout. Busy, no-answer, failed, and canceled arrive as status callbacks. |
 | `OUTBOUND_WORKER_ENABLED` | `true` | `true` | Boolean. | `false` leaves jobs pending. The loop does not start. |
@@ -196,7 +197,7 @@ The inbound TwiML sets `<Connect action="{PUBLIC_BASE_URL}/twilio/voice/inbound/
 
 When any leg checks the concurrent cap, an inbound row with no `ended_at` whose start (or created time, if start was never stored) is older than `MAX_CALL_DURATION_SECONDS` plus 60 seconds is marked terminal and is not counted. That covers an action or status callback that never arrived.
 
-The target leg asks Twilio for `machine_detection=Enable` and hangs up when `AnsweredBy` starts with `machine` or is `fax`. The callback uses `CALLBACK_MACHINE_DETECTION` (`DetectMessageEnd` by default) and plays the script for a human, `unknown`, or `machine_end_*` result. `fax` counts as a failed attempt. Those `AnsweredBy` values were checked with fakes, not on a live answering machine or voicemail box.
+The target leg asks Twilio for `machine_detection=Enable` with synchronous AMD (`async_amd` false) so `AnsweredBy` and `MachineDetectionDuration` arrive on the TwiML request. `machine_start` and `machine_end_*` are connected to ConversationRelay, the same as `human` and `unknown`. Only `fax` is hung up. A first target transcript that is clearly a voicemail greeting ends the call unsuccessful and still queues the customer callback. The target number is not dialed again. The callback uses `CALLBACK_MACHINE_DETECTION` (`DetectMessageEnd` by default) and plays the script for a human, `unknown`, or `machine_end_*` result. `fax` counts as a failed callback attempt. Those `AnsweredBy` values were checked with fakes, not on a live answering machine or voicemail box.
 
 ## Local database
 
@@ -221,7 +222,7 @@ Do this before a judge calls. Items that spend money or need your accounts are y
 
 1. Upgrade the web service off `plan: free` to an always-on instance. Free web services sleep after 15 minutes without inbound traffic, and spin-up takes about a minute, which is too slow for a voice webhook. The hackathon note calls this the Starter upgrade. The blueprint schema retrieved 14 Dec 2026 still lists a web plan id `starter` and also `0.5c-512mb`. The blueprint spec table from the same day lists `free` and then `0.5c-512mb`. Confirm the always-on plan in the Dashboard. Leave `numInstances` at 1 and `--workers 1`.
 2. Confirm the Postgres instance will still exist on 25 Jan 2027 01:00 UTC. A free database expires 30 days after creation. Upgrade it, or create it inside that window.
-3. Open `https://<PUBLIC_BASE_URL>/health`. Expect `{"status":"ok","version":"0.6.0"}` or a later version you deployed.
+3. Open `https://<PUBLIC_BASE_URL>/health`. Expect `{"status":"ok","version":"0.6.1"}` or a later version you deployed.
 4. Set `PUBLIC_BASE_URL` to that `https` origin. Set the Twilio voice webhook to `POST {PUBLIC_BASE_URL}/twilio/voice/inbound`. Set the number's call status callback to `POST {PUBLIC_BASE_URL}/twilio/voice/inbound/action`.
 5. Set `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, and `TWILIO_PHONE_NUMBER`. Set `ANTHROPIC_API_KEY`. Confirm geo permissions for the countries you will call, and that the caller ID may be presented.
 6. Set `TEST_TARGET_PHONE` (and any per-scenario override) to a handset a consenting participant will answer. Run a deploy so `python -m app.seed` activates that number. Fictional 555-01xx values such as `+15555550100` are for local tests. They are not a desk that will answer.

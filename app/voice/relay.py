@@ -15,7 +15,7 @@ import logging
 import re
 import time
 from dataclasses import dataclass, field
-from datetime import datetime
+
 from fastapi import WebSocket, WebSocketDisconnect
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -45,6 +45,8 @@ from app.voice.llm import LLM_ERRORS, IntakeModel, ModelTurnParser, system_promp
 from app.voice.when import dubai_now
 from app.voice.turn_log import log_turn
 from app.voice.security import call_token_nonce, query_has_call_token, verify_call_token
+from app.voice.silence import SilenceClock, run_silence_watch
+from app.voice.twiml import DISCLOSURE
 from app.scenarios.guards import find_payment_violations, find_phi_violations
 from app.voice.service import (
     authorize_inbound,
@@ -72,8 +74,8 @@ class CallSession:
     draft: dict = field(default_factory=dict)
     budget: object | None = None
     payload_input: dict | None = None
-    last_activity: datetime = field(default_factory=clock.utcnow)
     silence_prompts_sent: int = 0
+    silence: SilenceClock = field(default_factory=SilenceClock)
     generation: int = 0
     socket_id: int = 0
     closed: bool = False
@@ -145,7 +147,6 @@ class Relay:
             self.sessions[call_sid] = session
         session.socket_id += 1
         mine = session.socket_id
-        session.last_activity = clock.utcnow()
         self.session = session
         if context.status == RequestStatus.AUTHORIZED:
             session.phase = "authorized"
@@ -153,6 +154,10 @@ class Relay:
             await self.terminate("This test call is already closed.", "closed", incomplete_reason=None)
             return
 
+        # Twilio speaks the welcome greeting before any model reply. Hold the
+        # silence window until that greeting has had time to finish. A
+        # speaker-stop event, when it arrives, restarts the wait from then.
+        session.silence.expect_playback(DISCLOSURE)
         silence = asyncio.create_task(self._watch_silence())
         duration = asyncio.create_task(self._watch_duration())
         worker: asyncio.Task | None = None
@@ -175,25 +180,34 @@ class Relay:
                         continue
                     if not isinstance(incoming, dict):
                         continue
-                    session.last_activity = clock.utcnow()
                     kind = incoming.get("type")
+                    if kind == "info":
+                        self._on_info(incoming)
+                        continue
                     if kind == "interrupt":
                         # Stop TTS. Do not cancel extraction: the utterance that
                         # was already finalized still has to land in the slots.
+                        session.silence.note_caller(end_playback=True)
                         session.generation += 1
                         continue
                     if kind == "prompt":
                         spoken = incoming.get("voicePrompt")
                         text = spoken if isinstance(spoken, str) else ""
-                        if incoming.get("last") is False:
+                        partial = incoming.get("last") is False
+                        session.silence.note_caller(end_playback=not partial)
+                        if partial:
                             continue
                         session.silence_prompts_sent = 0
                         session.generation += 1
                         generation = session.generation
+                        session.silence.begin_generating()
                         worker = asyncio.create_task(self._respond(text, generation))
                         continue
                     if kind == "error":
                         logger.warning("conversation relay reported an error")
+                        session.silence.note_caller(end_playback=False)
+                        continue
+                    session.silence.note_caller(end_playback=False)
         except WebSocketDisconnect:
             pass
         finally:
@@ -280,6 +294,8 @@ class Relay:
                 self._apply_state(effect)
                 self._log_effect(effect, clean_utterance(utterance), started, stop_reason="error", truncated=False)
                 await self.speak(effect.speech, generation=generation)
+        finally:
+            session.silence.end_generating()
 
     async def _extract(self, utterance: str, recent: list[str], started: float) -> TurnEffect | None:
         session = self.session
@@ -391,23 +407,41 @@ class Relay:
         session.miss_field = effect.state.miss_field
         session.miss_count = effect.state.miss_count
 
+    def _on_info(self, incoming: dict) -> None:
+        name = incoming.get("name")
+        value = incoming.get("value")
+        session = self.session
+        assert session is not None
+        if name == "agentSpeaking" and value in {"on", "off"}:
+            session.silence.note_speaker(value == "on")
+            return
+        if name == "clientSpeaking" and value in {"on", "off"}:
+            session.silence.note_caller(end_playback=False)
+
     async def _watch_silence(self) -> None:
         session = self.session
         assert session is not None
-        while not session.closed:
-            timeout = float(self.settings.inbound_silence_seconds)
-            await asyncio.sleep(timeout)
-            if session.closed or session.phase in {"authorized", "closed"}:
-                return
-            idle = (clock.utcnow() - session.last_activity).total_seconds()
-            if idle + 0.01 < timeout:
-                continue
-            if session.silence_prompts_sent >= self.settings.inbound_silence_prompts:
-                await self.terminate(SILENCE_SPEECH, "silence", incomplete_reason="Caller was silent before approval")
-                return
+
+        async def on_check() -> None:
             session.silence_prompts_sent += 1
-            session.last_activity = clock.utcnow()
             await self.speak(SILENCE_CHECK, generation=None)
+
+        async def on_hangup() -> None:
+            await self.terminate(
+                SILENCE_SPEECH,
+                "silence",
+                incomplete_reason="Caller was silent before approval",
+            )
+
+        await run_silence_watch(
+            session.silence,
+            is_done=lambda: session.closed or session.phase in {"authorized", "closed"},
+            grace_seconds=lambda: float(self.settings.silence_grace_seconds),
+            window_seconds=lambda: float(self.settings.inbound_silence_seconds),
+            hang_up=lambda: session.silence_prompts_sent >= self.settings.inbound_silence_prompts,
+            on_check=on_check,
+            on_hangup=on_hangup,
+        )
 
     async def _watch_duration(self) -> None:
         remaining = self.settings.max_call_duration_seconds
@@ -444,6 +478,8 @@ class Relay:
         words = [word for word in text.split(" ") if word]
         if not words:
             return
+        if session is not None:
+            session.silence.expect_playback(text)
         async with self.lock:
             for index, word in enumerate(words):
                 if session is not None and generation is not None and session.generation != generation:

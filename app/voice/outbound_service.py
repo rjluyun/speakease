@@ -81,7 +81,25 @@ _INTERRUPTED = "The outbound attempt was interrupted before a call id was stored
 _BEFORE_ACCEPTANCE = "The call ended before the target accepted."
 _UNVERIFIED = "The call disconnected before acceptance could be verified."
 _MACHINE = "An answering machine answered the test call."
+_FAX = "A fax machine answered the test call."
 _MISMATCH = "The dialed number did not match the allowlisted target."
+_ANSWERED_BY = frozenset(
+    {
+        "human",
+        "unknown",
+        "machine_start",
+        "machine_end_beep",
+        "machine_end_silence",
+        "machine_end_other",
+        "fax",
+    }
+)
+# The first target transcript. AMD on this route is not reliable enough to
+# hang up, so these phrases are the only voicemail signal after connect.
+_VOICEMAIL_PHRASE = re.compile(
+    r"\b(?:leave (?:a |your )?message|after the (?:tone|beep)|not available)\b",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -307,12 +325,16 @@ def build_outbound_twiml(
     if _CALL_SID.fullmatch(call_sid) is None:
         return WebhookResult(404, "unknown call", "text/plain")
     remember_attempt_sid(factory, call_sid=call_sid, query=query, call_type=CallType.TARGET_OUTBOUND)
-    if _is_machine(form.get("AnsweredBy")):
+    _log_amd(form, call_sid)
+    # machine_start / machine_end_* are treated like human or unknown. Twilio
+    # AMD on the test route returned all three for calls that merely rang.
+    # Fax is the only AnsweredBy value that still hangs up. No redial.
+    if _is_fax(form.get("AnsweredBy")):
         finalize_outbound_call(
             factory,
             call_sid,
             outcome=Outcome.UNSUCCESSFUL,
-            failure_reason=_MACHINE,
+            failure_reason=_FAX,
             call_status="completed",
             marker=_MARKER_VOICEMAIL,
         )
@@ -775,11 +797,39 @@ def _normalize_status(value: str) -> str:
     return status
 
 
-def _is_machine(value: str | None) -> bool:
-    if not value:
+def _is_fax(value: str | None) -> bool:
+    return bool(value) and value.strip().lower() == "fax"
+
+
+def is_voicemail_greeting(text: str) -> bool:
+    """True when a target transcript is clearly a voicemail greeting."""
+    if not text:
         return False
-    lowered = value.strip().lower()
-    return lowered.startswith("machine") or lowered == "fax"
+    return _VOICEMAIL_PHRASE.search(text) is not None
+
+
+def _log_amd(form: dict[str, str], call_sid: str) -> None:
+    """Log AMD fields. Phone numbers are masked. The raw value is not logged."""
+    raw = (form.get("AnsweredBy") or "").strip().lower()
+    if not raw:
+        answered = "absent"
+    elif raw in _ANSWERED_BY:
+        answered = raw
+    else:
+        answered = "other"
+    raw_duration = (form.get("MachineDetectionDuration") or "").strip()
+    if raw_duration.isdigit() and len(raw_duration) <= 8:
+        duration = raw_duration
+    else:
+        duration = "absent"
+    logger.info(
+        "target amd call_sid=%s answered_by=%s machine_detection_duration=%s to=%s from=%s",
+        call_sid,
+        answered,
+        duration,
+        mask_phone(form.get("To") or ""),
+        mask_phone(form.get("From") or ""),
+    )
 
 
 def _duration(value: str | None) -> int | None:

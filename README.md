@@ -11,7 +11,7 @@ No live Twilio or Anthropic call has been placed from this repository. Tests use
 ## The three calls
 
 1. **Customer intake.** Twilio posts to `/twilio/voice/inbound`. ConversationRelay carries the conversation. The greeting says this is an AI research prototype and a simulated test. The caller picks one scenario, hears a summary of the validated fields, and must say an explicit yes. Approval stores the payload, links the active allowlisted test target, and enqueues one `TARGET_OUTBOUND` job (`target-outbound:{request_id}`). A hang-up before approval is `INCOMPLETE` and enqueues nothing.
-2. **Target call.** The worker dials only that target's phone number. An answering machine on this leg is hung up. A human answer opens a second ConversationRelay session. The opening line states the approved request. `CONFIRMED` requires an explicit confirmation that still fits the approved bounds. A repeat status callback does not dial again.
+2. **Target call.** The worker dials only that target's phone number. Twilio still reports answering-machine detection, but `machine_start` and `machine_end_*` are connected to ConversationRelay the same way a human or `unknown` answer is. Only `fax` is hung up. If the target's first words are a voicemail greeting, the call ends unsuccessful and the customer callback still runs. The target call is not redialed. The opening line states the approved request. `CONFIRMED` requires an explicit confirmation that still fits the approved bounds. A repeat status callback does not dial again.
 3. **Customer callback.** The same worker dials `requests.customer_phone` and speaks a fixed script from the stored outcome. There is no model on this leg. The script plays twice, with a pause before each `<Say>`. `DetectMessageEnd` is the default so a voicemail beep can finish before Twilio fetches that TwiML. Withheld caller ID is skipped.
 
 `EMERGENCY_OUTBOUND_KILL_SWITCH=true` refuses a new approval and refuses both dials. Pending jobs stay pending.
@@ -166,7 +166,7 @@ python -m app.seed
 uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1
 ```
 
-`GET /health` returns `{"status":"ok","version":"0.6.0"}`. Use `--workers 1` locally as well. A second worker would split the sockets from the job loop.
+`GET /health` returns `{"status":"ok","version":"0.6.1"}`. Use `--workers 1` locally as well. A second worker would split the sockets from the job loop.
 
 `python -m app.seed` upserts one active fictional test target per scenario. A later run with a different phone deactivates the previous number for that scenario.
 
@@ -254,7 +254,7 @@ Generate the admin hash with `python -m app.admin.passwords`. Generate the sessi
 
 - Callback Calls parameters (`machine_detection` of `DetectMessageEnd` or `Enable`, `record=False`, `timeout`, `time_limit`, and the status callback events) match the Twilio Calls API and the Python SDK `calls.create` signature. Leaving a message after `machine_end_beep` was not exercised on a live voicemail box. International geo permissions can still reject the callback even when the number is valid E.164.
 - A crash after Twilio accepts a callback or target call is covered by a mocked test that persists an attempt token and reconciles it from the status webhook. Listing calls by that token against a live Twilio account was not run.
-- Outbound Calls parameters used here (`url`, `status_callback`, `status_callback_event` of initiated/ringing/answered/completed, `timeout`, `time_limit`, `machine_detection="Enable"`, `record=False`) match the Twilio Python SDK `calls.create` signature. `AnsweredBy` values such as `machine_start` and `human` were not exercised on a live call. An answering machine on the target leg is hung up on; that path is mocked. The customer callback plays the script for a machine instead of hanging up.
+- Outbound Calls parameters used here (`url`, `status_callback`, `status_callback_event` of initiated/ringing/answered/completed, `timeout`, `time_limit`, `machine_detection="Enable"`, `async_amd=False`, `record=False`) match the Twilio Python SDK `calls.create` signature. `AnsweredBy` values such as `machine_start` and `human` were not exercised on a live call. A `machine_*` result on the target leg is connected to the AI relay; only `fax` is hung up. That path is mocked. The customer callback plays the script for a machine instead of hanging up.
 - ConversationRelay on an outbound call uses the same `<ConversationRelay>` noun and WebSocket messages as the inbound leg. Audio on a real outbound call was not tested.
 - ConversationRelay audio, Google voice `en-US-Chirp3-HD-Aoede`, and Deepgram transcription were taken from Twilio's ConversationRelay TwiML reference and were not placed on a live call. Error 64106 means the voice or language is rejected by the account.
 - Twilio's WebSocket messages page also says to validate `X-Twilio-Signature` on the socket handshake. This phase authenticates the `setup` event with `callToken`. The handshake header was not implemented.

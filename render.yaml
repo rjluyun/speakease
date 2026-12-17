@@ -78,6 +78,8 @@ services:
         value: "120"
       - key: INBOUND_SILENCE_SECONDS
         value: "15"
+      - key: SILENCE_GRACE_SECONDS
+        value: "3"
       - key: INBOUND_SILENCE_PROMPTS
         value: "1"
       - key: OUTBOUND_POLL_SECONDS
