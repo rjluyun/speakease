@@ -1,12 +1,55 @@
 # SpeakEase AI
 
-SpeakEase is a phone-only voice proxy for people who get anxious about calling. The caller talks only to SpeakEase. After they approve a bounded request, one outbound call goes to an allowlisted test desk, and SpeakEase calls the customer back with a spoken summary of the verified outcome.
+**An AI voice agent that makes the call, so shy customers don't have to.**
+Twilio Voice AI Hackathon · Track 1 — The Voice AI Agent
 
-Five scenarios share that three-call engine: `FOOD_ORDER`, `SUPPORT_INQUIRY`, `APPOINTMENT_BOOKING`, `RESTAURANT_RESERVATION`, and `ITEM_AVAILABILITY`. The Scenario Registry holds the bounds, the payload checks, and the callback wording. The model extracts fields. The server decides whether the outcome is `CONFIRMED`, `UNSUCCESSFUL`, or `UNCERTAIN`.
+SpeakEase is a phone-only AI proxy for people who get anxious about calling.
+The customer calls SpeakEase, describes one bounded request, and approves the
+read-back. SpeakEase then calls the other side, identifies itself immediately
+as an AI research prototype, makes only the approved request, and calls the
+customer back with an honest result: **CONFIRMED**, **UNSUCCESSFUL**, or
+**UNCERTAIN**. It never fakes a success — the backend state machine, not the
+language model, decides the outcome.
 
-This repository is for the Twilio Voice AI Hackathon, Track 1: The Voice AI Agent (deadline 26 Jan 2027, 5:00 AM Dubai / 25 Jan 2027 01:00 UTC). The stack is Python and FastAPI, Twilio Programmable Voice and ConversationRelay, Anthropic Claude Haiku, and PostgreSQL. Production shape is one Render web service (`--workers 1`, in-process asyncio worker) and Render Postgres.
+## Judges: try it in one call
 
-No live Twilio or Anthropic call has been placed from this repository. Tests use fakes. Anything that depends on a real call is listed under [Not verified against a live call](#not-verified-against-a-live-call).
+Call **+1 572-223-3343** and say in one sentence, for example:
+
+> "Check if black wireless headphones are in stock, one pair, up to $50, hold today under Alex."
+
+Approve the read-back, hang up, and wait for the callback with the result.
+Please call only this official test number, and use fictional details only.
+
+Demo video (2:41): https://youtu.be/QoNGygvOtww
+(Store Item Check shown as a full live call; Restaurant Reservation as a
+clearly labeled simulated walkthrough of the same loop.)
+
+Food ordering, appointment booking, store item-availability checking,
+restaurant reservation, and support inquiry — and many more everyday calls —
+share the same request lifecycle. Each scenario is bounded, with explicit
+refusals (for example: no payments, no medical details, no reservation
+deposits, no item substitutes or prepayment, no account changes).
+
+## Safety and honesty (testing phase)
+
+- Outbound calls go only to a **fictional, allowlisted test desk** operated by
+  a consenting test participant. All names, numbers, and request details in
+  testing are fictional.
+- **No payments are processed and no real orders or bookings are placed.**
+- SpeakEase identifies itself as an AI research prototype on every outbound
+  call. Recording is off by default; demo calls were recorded only with the
+  consent of all participants.
+- The model cannot choose a phone number, skip approval, or override a
+  refusal. Every field, budget, and time window is validated deterministically
+  on the server, and an emergency kill switch can stop all outbound dialing.
+- Stack: Twilio Voice + ConversationRelay, Claude Haiku (`claude-haiku-4-5`),
+  Python/FastAPI, deployed on Render. The live deployment uses a small local
+  database file for request/job state — enough for this bounded, allowlisted
+  test, with the known trade-off that a redeploy or restart clears that
+  history. **250 automated tests** cover inbound, outbound, callback, admin,
+  scenarios, jobs, state transitions, and security, with no live Twilio or
+  Anthropic calls in the test suite. Live end-to-end calls have been tested;
+  conversation polish is in progress.
 
 ## The three calls
 
@@ -48,7 +91,7 @@ flowchart TB
     Registry[Scenario Registry]
     Admin["/admin read-only"]
   end
-  DB[(Render Postgres)]
+  DB[(Local database file)]
   Haiku[Claude Haiku]
 
   Customer -->|call 1| Voice
@@ -76,7 +119,7 @@ sequenceDiagram
   participant Twilio
   participant App as SpeakEase
   participant Haiku as Claude Haiku
-  participant DB as Postgres
+  participant DB as Database
   actor Desk as Test target
 
   Customer->>Twilio: Call 1 to the Twilio number
@@ -119,7 +162,7 @@ app/scenarios/       Scenario Registry and the five scenarios
 app/voice/           Inbound, outbound, and callback legs
 alembic/             Migrations
 tests/               pytest, with Twilio and Haiku faked
-render.yaml          Single-instance web service and Postgres
+render.yaml          Single-instance web service
 docs/DEPLOYMENT.md   Deploy steps, env vars, Twilio, pre-judging checklist
 ```
 
@@ -207,7 +250,7 @@ Use a Twilio number you already have. Leave call recording off.
 2. Set `TWILIO_AUTH_TOKEN`, and `TWILIO_ACCOUNT_SID` if the webhook should require a matching `AccountSid`.
 3. Phone Numbers → the number → Voice. "A call comes in": Webhook, HTTP POST, `{PUBLIC_BASE_URL}/twilio/voice/inbound`.
 4. Leave the number's status callback empty. Target calls use `{PUBLIC_BASE_URL}/twilio/voice/outbound/status`. Customer callbacks use `{PUBLIC_BASE_URL}/twilio/voice/callback/status`.
-5. Accept the ConversationRelay predictive and generative AI addendum. The TwiML asks for Google voice `en-US-Chirp3-HD-Aoede` and Deepgram. Twilio error 64106 means the voice or language was rejected. That error has not been observed on a live call from this repo.
+5. Accept the ConversationRelay predictive and generative AI addendum. The TwiML asks for Google voice `en-US-Chirp3-HD-Aoede` and Deepgram. Twilio error 64106 means the voice or language was rejected. That error was not observed in live testing.
 6. Enable geographic permissions only for the countries you will actually call. Set `TWILIO_PHONE_NUMBER` to the caller ID you are allowed to present.
 7. Set `ANTHROPIC_API_KEY`. Confirm `ANTHROPIC_MODEL` (`claude-haiku-4-5` by default) is enabled on the key before a live call.
 
@@ -241,7 +284,7 @@ Generate the admin hash with `python -m app.admin.passwords`. Generate the sessi
 
 ## Limitations
 
-- Live Twilio audio, machine detection, geographic permissions, and the Anthropic Messages API have not been exercised from this repository. The suite proves the code paths with fakes.
+- Live end-to-end calls have been tested (December 2026); conversation polish is in progress — the agent can still occasionally re-ask for a detail or miss what was said. Some edge paths below (voicemail/machine detection variants, geographic permissions) remain exercised only with fakes.
 - One uvicorn worker and one instance. A second process would split sockets from the job loop.
 - A free Render web service spins down after 15 minutes without inbound traffic. Judging needs an always-on instance. See the checklist in [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 - Inbound duration is enforced in the socket. The customer places that call, so the app cannot set Twilio `time_limit` when the inbound call is created. Target and callback creates do pass `time_limit`.
@@ -250,16 +293,16 @@ Generate the admin hash with `python -m app.admin.passwords`. Generate the sessi
 - The WebSocket handshake does not check `X-Twilio-Signature`. The `setup` message is authenticated with `callToken`.
 - `applicationReconnect` is off. A dropped socket ends the call instead of replaying events, which would risk a second approval.
 
-## Not verified against a live call
+## Live-call notes and remaining unverified paths
 
 - Callback Calls parameters (`machine_detection` of `DetectMessageEnd` or `Enable`, `record=False`, `timeout`, `time_limit`, and the status callback events) match the Twilio Calls API and the Python SDK `calls.create` signature. Leaving a message after `machine_end_beep` was not exercised on a live voicemail box. International geo permissions can still reject the callback even when the number is valid E.164.
 - A crash after Twilio accepts a callback or target call is covered by a mocked test that persists an attempt token and reconciles it from the status webhook. Listing calls by that token against a live Twilio account was not run.
 - Outbound Calls parameters used here (`url`, `status_callback`, `status_callback_event` of initiated/ringing/answered/completed, `timeout`, `time_limit`, `machine_detection="Enable"`, `async_amd=False`, `record=False`) match the Twilio Python SDK `calls.create` signature. `AnsweredBy` values such as `machine_start` and `human` were not exercised on a live call. A `machine_*` result on the target leg is connected to the AI relay; only `fax` is hung up. That path is mocked. The customer callback plays the script for a machine instead of hanging up.
-- ConversationRelay on an outbound call uses the same `<ConversationRelay>` noun and WebSocket messages as the inbound leg. Audio on a real outbound call was not tested.
-- ConversationRelay audio, Google voice `en-US-Chirp3-HD-Aoede`, and Deepgram transcription were taken from Twilio's ConversationRelay TwiML reference and were not placed on a live call. Error 64106 means the voice or language is rejected by the account.
+- ConversationRelay on an outbound call uses the same `<ConversationRelay>` noun and WebSocket messages as the inbound leg. Outbound ConversationRelay audio has since been exercised in live end-to-end test calls.
+- ConversationRelay audio, Google voice `en-US-Chirp3-HD-Aoede`, and Deepgram transcription were exercised in live end-to-end test calls. Error 64106 means the voice or language is rejected by the account.
 - Twilio's WebSocket messages page also says to validate `X-Twilio-Signature` on the socket handshake. This phase authenticates the `setup` event with `callToken`. The handshake header was not implemented.
 - One TwiML example shows `<Parameter>` values flattened on the setup JSON. The WebSocket messages page nests them under `customParameters`. The socket accepts both.
-- `claude-haiku-4-5` is the configured model id and appears in current Anthropic streaming examples. This repo did not call the live Messages API.
+- `claude-haiku-4-5` is the configured model id, exercised in live end-to-end test calls.
 - `applicationReconnect` is left off. A dropped socket ends the call (Twilio 64105) instead of replaying events, which would risk a second approval. Twilio also has its own max-duration error 64104; the app enforces `MAX_CALL_DURATION_SECONDS` separately.
 - Text tokens use boolean `interruptible` / `preemptible`, which is what the WebSocket message schema describes. The TwiML attribute uses `any`.
 
