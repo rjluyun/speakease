@@ -2,9 +2,10 @@
 
 The worker claims one ``TARGET_OUTBOUND`` job, checks the kill switch, the
 allowlist, and the caps, then dials only that target's number. Status
-callbacks and the ConversationRelay session record one outcome. A second
-callback does not create another job or another dial. ``UNCERTAIN`` does not
-enqueue a retry.
+callbacks and the ConversationRelay session record one outcome. A first
+``no-answer`` schedules one delayed retry of the same job. A second callback
+does not create another job or another dial. ``UNCERTAIN`` does not enqueue
+a retry.
 """
 
 from __future__ import annotations
@@ -13,7 +14,7 @@ import logging
 import re
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 from sqlalchemy import func, select
@@ -29,6 +30,8 @@ from app.jobs import (
     customer_callback_idempotency_key,
     enqueue_job,
     fail_job,
+    reschedule_job,
+    transition_job,
 )
 from app.jsonutil import to_jsonable
 from app.models import BackgroundJob, CallTransaction, ServiceRequest, Target
@@ -73,11 +76,14 @@ _TERMINAL_FAILURES = {
     "canceled": "The outbound call was canceled before the target accepted.",
 }
 _PROGRESS = {"queued", "initiated", "ringing", "answered", "in-progress"}
+_ANSWERED_STATUSES = frozenset({"answered", "in-progress", "completed"})
+_TARGET_MAX_ATTEMPTS = 2
 _MARKER_ACCEPTANCE = "possible_acceptance"
 _MARKER_VOICEMAIL = "voicemail"
 _ALLOWLIST = "The target is not an allowlisted active test desk."
 _DIAL_FAILED = "The outbound call could not be placed."
 _INTERRUPTED = "The outbound attempt was interrupted before a call id was stored."
+_KILL_SWITCH_RETRY = "Outbound dialing was stopped by the emergency kill switch."
 _BEFORE_ACCEPTANCE = "The call ended before the target accepted."
 _UNVERIFIED = "The call disconnected before acceptance could be verified."
 _MACHINE = "An answering machine answered the test call."
@@ -118,6 +124,7 @@ class OutboundContext:
 def process_next_outbound(settings: Settings, factory: sessionmaker[Session], dialer: CallDialer) -> str:
     """Claim and dial at most one due target job. Safe to run from one worker."""
     if settings.emergency_outbound_kill_switch:
+        _finish_due_retry_blocked_by_kill_switch(factory)
         return "kill_switch"
     if not settings.twilio_phone_number:
         return "no_caller_id"
@@ -132,22 +139,46 @@ def process_next_outbound(settings: Settings, factory: sessionmaker[Session], di
             db.commit()
             return "idle"
         request = db.get(ServiceRequest, job.request_id)
-        if request is None or request.request_status != RequestStatus.AUTHORIZED:
-            if request is not None and request.request_status == RequestStatus.COMPLETED:
-                if job.job_status == JobStatus.IN_PROGRESS:
-                    complete_job(job)
-            else:
-                fail_job(job)
+        if request is None:
+            fail_job(job)
             db.commit()
             return "stale"
+        if request.request_status == RequestStatus.COMPLETED:
+            if job.job_status == JobStatus.IN_PROGRESS:
+                complete_job(job)
+            db.commit()
+            return "stale"
+        retrying = request.request_status == RequestStatus.CALLING_TARGET and _no_answer_retry_ready(
+            db, request, job
+        )
+        if request.request_status != RequestStatus.AUTHORIZED and not retrying:
+            if request.request_status == RequestStatus.CALLING_TARGET and _blocking_outbound_call(
+                db, request.request_id
+            ):
+                db.commit()
+                return "already_dialed"
+            fail_job(job)
+            db.commit()
+            return "stale"
+        if retrying and job.attempt_count > _TARGET_MAX_ATTEMPTS:
+            _finish_request(
+                db,
+                request,
+                job,
+                outcome=Outcome.UNSUCCESSFUL,
+                reason=_TERMINAL_FAILURES["no-answer"],
+            )
+            db.commit()
+            return "exhausted"
         target, reason = _allowed_target(db, request)
         if target is None:
             _finish_request(db, request, job, outcome=Outcome.UNSUCCESSFUL, reason=reason or _ALLOWLIST)
             db.commit()
             logger.info("outbound blocked before dial request_id=%s", request.request_id)
             return "blocked"
-        existing = _outbound_call(db, request.request_id)
-        if existing is not None:
+        if _blocking_outbound_call(db, request.request_id) or (
+            not retrying and _latest_outbound_call(db, request.request_id) is not None
+        ):
             db.commit()
             return "already_dialed"
         request_id = request.request_id
@@ -163,7 +194,8 @@ def process_next_outbound(settings: Settings, factory: sessionmaker[Session], di
                 started_at=clock.utcnow(),
             )
         )
-        apply_request_transition(request, RequestStatus.CALLING_TARGET)
+        if request.request_status == RequestStatus.AUTHORIZED:
+            apply_request_transition(request, RequestStatus.CALLING_TARGET)
         db.commit()
 
     twiml_url, status_url = attempt_urls(
@@ -204,7 +236,7 @@ def _abandon_failed_outbound(factory: sessionmaker[Session], request_id: uuid.UU
         if request is None:
             db.commit()
             return
-        pending = _outbound_call(db, request_id)
+        pending = _open_outbound_call(db, request_id)
         if pending is not None and not is_pending_sid(pending.twilio_call_sid):
             db.commit()
             return
@@ -217,7 +249,7 @@ def _abandon_failed_outbound(factory: sessionmaker[Session], request_id: uuid.UU
 
 
 def _store_real_sid(db: Session, request_id: uuid.UUID, call_sid: str) -> bool:
-    pending = _outbound_call(db, request_id)
+    pending = _open_outbound_call(db, request_id)
     if pending is None or pending.twilio_call_sid == call_sid:
         return pending is not None
     if not is_pending_sid(pending.twilio_call_sid):
@@ -274,7 +306,7 @@ def recover_interrupted_outbound(
                 complete_job(job)
                 closed += 1
                 continue
-            call = _outbound_call(db, request.request_id)
+            call = _open_outbound_call(db, request.request_id)
             if request.request_status == RequestStatus.CALLING_TARGET and call is not None:
                 if is_pending_sid(call.twilio_call_sid):
                     found = _resolve_pending_outbound(settings, lookup, request, call)
@@ -285,7 +317,16 @@ def recover_interrupted_outbound(
                     _finish_request(db, request, job, outcome=Outcome.UNCERTAIN, reason=_INTERRUPTED, call=call)
                     closed += 1
                 continue
-            if request.request_status == RequestStatus.AUTHORIZED and call is None:
+            latest = _latest_outbound_call(db, request.request_id)
+            if (
+                request.request_status == RequestStatus.CALLING_TARGET
+                and latest is not None
+                and _ended_no_answer(latest)
+                and job.job_status == JobStatus.IN_PROGRESS
+            ):
+                reschedule_job(job, scheduled_at=clock.utcnow())
+                continue
+            if request.request_status == RequestStatus.AUTHORIZED and latest is None:
                 _finish_request(db, request, job, outcome=Outcome.UNCERTAIN, reason=_INTERRUPTED)
                 closed += 1
         db.commit()
@@ -416,11 +457,34 @@ def build_outbound_status(
                 call.updated_at = clock.utcnow()
             db.commit()
             return WebhookResult(200, "ok", "text/plain")
+        job = _target_job(db, request.request_id)
+        if call.ended_at is not None:
+            _touch_call(call, status, duration)
+            db.commit()
+            return WebhookResult(200, "ok", "text/plain")
+        if status == "no-answer" and _can_schedule_no_answer_retry(job, call):
+            delay = settings.outbound_no_answer_retry_seconds
+            _end_call_without_outcome(call, status, duration)
+            reschedule_job(
+                job,
+                scheduled_at=clock.utcnow() + timedelta(seconds=delay),
+            )
+            target = db.get(Target, request.target_id) if request.target_id else None
+            phone = target.phone_number if target is not None else ""
+            db.commit()
+            logger.info(
+                "target outbound no-answer retry scheduled request_id=%s call_sid=%s to=%s delay_seconds=%s",
+                request.request_id,
+                call_sid,
+                mask_phone(phone),
+                delay,
+            )
+            return WebhookResult(200, "ok", "text/plain")
         outcome, reason = _outcome_for_terminal(call, status)
         _finish_request(
             db,
             request,
-            _target_job(db, request.request_id),
+            job,
             outcome=outcome,
             reason=reason,
             call=call,
@@ -673,12 +737,123 @@ def _allowed_target(db: Session, request: ServiceRequest) -> tuple[Target | None
     return target, None
 
 
-def _outbound_call(db: Session, request_id: uuid.UUID) -> CallTransaction | None:
-    return db.scalar(
-        select(CallTransaction)
-        .where(CallTransaction.request_id == request_id)
-        .where(CallTransaction.call_type == CallType.TARGET_OUTBOUND)
+def _target_calls(db: Session, request_id: uuid.UUID) -> list[CallTransaction]:
+    return list(
+        db.scalars(
+            select(CallTransaction)
+            .where(CallTransaction.request_id == request_id)
+            .where(CallTransaction.call_type == CallType.TARGET_OUTBOUND)
+            .order_by(CallTransaction.created_at.asc(), CallTransaction.call_id.asc())
+        ).all()
     )
+
+
+def _latest_outbound_call(db: Session, request_id: uuid.UUID) -> CallTransaction | None:
+    calls = _target_calls(db, request_id)
+    return calls[-1] if calls else None
+
+
+def _open_outbound_call(db: Session, request_id: uuid.UUID) -> CallTransaction | None:
+    for call in reversed(_target_calls(db, request_id)):
+        if call.ended_at is None:
+            return call
+    return None
+
+
+def _ended_no_answer(call: CallTransaction) -> bool:
+    return call.ended_at is not None and call.call_status == "no-answer" and call.outcome is None
+
+
+def _call_was_answered(call: CallTransaction) -> bool:
+    if call.outcome is not None:
+        return True
+    return call.call_status in _ANSWERED_STATUSES
+
+
+def _blocking_outbound_call(db: Session, request_id: uuid.UUID) -> bool:
+    """True when a target call is still open or was answered.
+
+    Earlier rows that ended ``no-answer`` are ignored so the single retry can
+    place a second dial. Busy, failed, canceled, and any other terminal row
+    still block.
+    """
+    for call in _target_calls(db, request_id):
+        if call.ended_at is None or _call_was_answered(call):
+            return True
+        if not _ended_no_answer(call):
+            return True
+    return False
+
+
+def _no_answer_retry_ready(db: Session, request: ServiceRequest, job: BackgroundJob) -> bool:
+    if request.request_status != RequestStatus.CALLING_TARGET:
+        return False
+    calls = _target_calls(db, request.request_id)
+    if not calls or _blocking_outbound_call(db, request.request_id):
+        return False
+    return all(_ended_no_answer(call) for call in calls)
+
+
+def _can_schedule_no_answer_retry(job: BackgroundJob | None, call: CallTransaction) -> bool:
+    return (
+        job is not None
+        and job.job_status == JobStatus.IN_PROGRESS
+        and job.attempt_count < _TARGET_MAX_ATTEMPTS
+        and call.ended_at is None
+    )
+
+
+def _end_call_without_outcome(call: CallTransaction, status: str, duration: int | None) -> None:
+    now = clock.utcnow()
+    call.call_status = status
+    call.ended_at = call.ended_at or now
+    if duration is not None:
+        call.duration_seconds = duration
+    elif call.started_at is not None and call.duration_seconds is None:
+        started = call.started_at
+        if started.tzinfo is None:
+            started = started.replace(tzinfo=timezone.utc)
+        call.duration_seconds = max(0, int((now - started).total_seconds()))
+    call.updated_at = now
+
+
+def _finish_due_retry_blocked_by_kill_switch(factory: sessionmaker[Session]) -> bool:
+    """Close one due unanswered-target retry without dialing."""
+    with write_lock, factory() as db:
+        now = clock.utcnow()
+        jobs = list(
+            db.scalars(
+                select(BackgroundJob)
+                .where(BackgroundJob.job_type == JobType.TARGET_OUTBOUND)
+                .where(BackgroundJob.job_status == JobStatus.PENDING)
+                .where(BackgroundJob.scheduled_at <= now)
+                .order_by(BackgroundJob.scheduled_at.asc(), BackgroundJob.job_id.asc())
+            ).all()
+        )
+        for job in jobs:
+            request = db.get(ServiceRequest, job.request_id)
+            if request is None or not _no_answer_retry_ready(db, request, job):
+                continue
+            job.attempt_count += 1
+            transition_job(job, JobStatus.IN_PROGRESS, now=now)
+            _finish_request(
+                db,
+                request,
+                job,
+                outcome=Outcome.UNSUCCESSFUL,
+                reason=_KILL_SWITCH_RETRY,
+            )
+            target = db.get(Target, request.target_id) if request.target_id else None
+            phone = target.phone_number if target is not None else ""
+            db.commit()
+            logger.info(
+                "target outbound retry blocked by kill switch request_id=%s to=%s",
+                request.request_id,
+                mask_phone(phone),
+            )
+            return True
+        db.commit()
+        return False
 
 
 def _target_job(db: Session, request_id: uuid.UUID) -> BackgroundJob | None:

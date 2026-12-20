@@ -24,7 +24,8 @@ from app.models import BackgroundJob
 
 JOB_TRANSITIONS: dict[JobStatus, frozenset[JobStatus]] = {
     JobStatus.PENDING: frozenset({JobStatus.IN_PROGRESS, JobStatus.CANCELLED}),
-    # PENDING is only used to schedule a callback retry. attempt_count is kept.
+    # PENDING is used to schedule a callback retry or a target no-answer retry.
+    # attempt_count is kept.
     JobStatus.IN_PROGRESS: frozenset({JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.PENDING}),
     JobStatus.COMPLETED: frozenset(),
     JobStatus.FAILED: frozenset(),
@@ -154,8 +155,9 @@ def cancel_job(job: BackgroundJob, *, now: datetime | None = None) -> None:
 def reschedule_job(job: BackgroundJob, *, scheduled_at: datetime, now: datetime | None = None) -> None:
     """Put an in-progress job back to PENDING at ``scheduled_at``.
 
-    Used for callback backoff. ``attempt_count`` stays where the claim left it
-    so the next claim is the next attempt, not a reset.
+    Used for callback backoff and the single target no-answer retry.
+    ``attempt_count`` stays where the claim left it so the next claim is the
+    next attempt, not a reset.
     """
     transition_job(job, JobStatus.PENDING, now=now)
     job.scheduled_at = scheduled_at

@@ -606,7 +606,7 @@ def test_slot_outside_the_approved_window_is_rejected(outbound) -> None:
     assert finished.failure_reason == "The offered slot is outside the approved window."
 
 
-@pytest.mark.parametrize("status", ["busy", "no-answer", "failed", "canceled"])
+@pytest.mark.parametrize("status", ["busy", "failed", "canceled"])
 def test_terminal_status_is_unsuccessful_and_duplicate_callbacks_are_idempotent(outbound, status: str) -> None:
     client, dialer, _model = outbound
     request_id, _payload = _store_request(CONFIRMED_CASES[0])
@@ -639,6 +639,249 @@ def test_terminal_status_is_unsuccessful_and_duplicate_callbacks_are_idempotent(
     assert calls[0].duration_seconds == 0
     with app.state.session_factory() as db:
         assert db.scalar(select(func.count()).select_from(BackgroundJob)) == 2
+
+
+def _sid(number: int) -> str:
+    return "CA" + f"{number:032x}"
+
+
+def _make_retry_due(request_id) -> None:
+    with app.state.session_factory() as db:
+        job = db.scalar(
+            select(BackgroundJob)
+            .where(BackgroundJob.request_id == request_id)
+            .where(BackgroundJob.job_type == JobType.TARGET_OUTBOUND)
+        )
+        assert job is not None
+        job.scheduled_at = clock.utcnow() - timedelta(seconds=1)
+        db.commit()
+
+
+def _outbound_job(request_id) -> BackgroundJob:
+    jobs = [job for job in _jobs(request_id) if job.job_type == JobType.TARGET_OUTBOUND]
+    assert len(jobs) == 1
+    return jobs[0]
+
+
+def test_first_no_answer_schedules_one_retry_without_callback(outbound) -> None:
+    client, dialer, _model = outbound
+    request_id, _payload = _store_request(CONFIRMED_CASES[0])
+    _dial(dialer)
+    first_sid = _sid(1)
+    form = {"CallSid": first_sid, "CallStatus": "no-answer", "CallDuration": "0"}
+    bag: list[str] = []
+
+    class _Capture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            bag.append(record.getMessage())
+
+    handler = _Capture()
+    logger = logging.getLogger("speakease.outbound")
+    logger.addHandler(handler)
+    try:
+        first = _post_status(client, form)
+    finally:
+        logger.removeHandler(handler)
+    assert first.status_code == 200
+    request = _load_request(request_id)
+    assert request.request_status == RequestStatus.CALLING_TARGET
+    assert request.outcome is None
+    job = _outbound_job(request_id)
+    assert job.job_status == JobStatus.PENDING
+    assert job.attempt_count == 1
+    delay = app.state.settings.outbound_no_answer_retry_seconds
+    scheduled = job.scheduled_at
+    if scheduled.tzinfo is None:
+        scheduled = scheduled.replace(tzinfo=clock.utcnow().tzinfo)
+    assert scheduled > clock.utcnow() + timedelta(seconds=max(delay - 2, 0))
+    calls = _calls(request_id)
+    assert len(calls) == 1
+    assert calls[0].call_status == "no-answer"
+    assert calls[0].ended_at is not None
+    assert calls[0].outcome is None
+    assert not any(row.job_type == JobType.CUSTOMER_CALLBACK for row in _jobs(request_id))
+    text = "\n".join(bag)
+    assert "no-answer retry scheduled" in text
+    assert "+155****0100" in text
+    assert PHONE not in text
+    duplicate = _post_status(client, {**form, "CallDuration": "99"})
+    assert duplicate.status_code == 200
+    again = _outbound_job(request_id)
+    assert again.job_status == JobStatus.PENDING
+    assert again.attempt_count == 1
+    assert again.scheduled_at == job.scheduled_at
+    assert _load_request(request_id).request_status == RequestStatus.CALLING_TARGET
+    assert _calls(request_id)[0].duration_seconds == 0
+    assert process_next_outbound(app.state.settings, app.state.session_factory, dialer) == "idle"
+    assert len(dialer.calls) == 1
+
+
+def test_no_answer_retry_places_a_second_call_with_a_fresh_attempt(outbound) -> None:
+    client, dialer, _model = outbound
+    request_id, _payload = _store_request(CONFIRMED_CASES[0])
+    _dial(dialer)
+    first_token = parse_qs(urlsplit(str(dialer.calls[0]["twiml_url"])).query)["attempt"][0]
+    assert _post_status(client, {"CallSid": _sid(1), "CallStatus": "no-answer", "CallDuration": "0"}).status_code == 200
+    _make_retry_due(request_id)
+    assert process_next_outbound(app.state.settings, app.state.session_factory, dialer) == "dialed"
+    assert len(dialer.calls) == 2
+    second = dialer.calls[1]
+    assert second["to"] == PHONE
+    second_token = _assert_attempt_pair(
+        str(second["twiml_url"]), str(second["status_callback_url"]), OUTBOUND_TWIML_PATH, OUTBOUND_STATUS_PATH
+    )
+    assert second_token != first_token
+    request = _load_request(request_id)
+    assert request.request_status == RequestStatus.CALLING_TARGET
+    job = _outbound_job(request_id)
+    assert job.job_status == JobStatus.IN_PROGRESS
+    assert job.attempt_count == 2
+    calls = _calls(request_id)
+    assert len(calls) == 2
+    opened = _post_twiml(client, _answered_form(_sid(2)))
+    assert opened.status_code == 200
+    assert "ConversationRelay" in opened.text
+    assert "automated AI" in opened.text
+    assert "simulated test" in opened.text
+    late = _post_status(client, {"CallSid": _sid(1), "CallStatus": "no-answer", "CallDuration": "0"})
+    assert late.status_code == 200
+    assert _load_request(request_id).request_status == RequestStatus.CALLING_TARGET
+    assert _load_request(request_id).outcome is None
+    assert process_next_outbound(app.state.settings, app.state.session_factory, dialer) == "idle"
+    assert len(dialer.calls) == 2
+
+
+def test_second_no_answer_is_final_and_queues_one_callback(outbound) -> None:
+    client, dialer, _model = outbound
+    request_id, _payload = _store_request(CONFIRMED_CASES[0])
+    _dial(dialer)
+    assert _post_status(client, {"CallSid": _sid(1), "CallStatus": "no-answer", "CallDuration": "0"}).status_code == 200
+    _make_retry_due(request_id)
+    assert process_next_outbound(app.state.settings, app.state.session_factory, dialer) == "dialed"
+    second = _post_status(client, {"CallSid": _sid(2), "CallStatus": "no-answer", "CallDuration": "0"})
+    assert second.status_code == 200
+    request = _load_request(request_id)
+    assert request.request_status == RequestStatus.COMPLETED
+    assert request.outcome == Outcome.UNSUCCESSFUL
+    assert request.failure_reason == "The target did not answer."
+    completed_at = request.completed_at
+    duplicate = _post_status(client, {"CallSid": _sid(2), "CallStatus": "no-answer", "CallDuration": "12"})
+    assert duplicate.status_code == 200
+    again = _load_request(request_id)
+    assert again.outcome == Outcome.UNSUCCESSFUL
+    assert again.completed_at == completed_at
+    job = _outbound_job(request_id)
+    assert job.job_status == JobStatus.COMPLETED
+    assert job.attempt_count == 2
+    callback_jobs = [row for row in _jobs(request_id) if row.job_type == JobType.CUSTOMER_CALLBACK]
+    assert len(callback_jobs) == 1
+    assert callback_jobs[0].idempotency_key == f"customer-callback:{request_id}"
+    calls = _calls(request_id)
+    assert len(calls) == 2
+    assert {call.call_status for call in calls} == {"no-answer"}
+    assert process_next_outbound(app.state.settings, app.state.session_factory, dialer) == "idle"
+    assert len(dialer.calls) == 2
+
+
+def test_retry_answer_can_confirm_and_still_plays_the_disclosure(outbound) -> None:
+    client, dialer, model = outbound
+    request_id, _payload = _store_request(CONFIRMED_CASES[0])
+    _dial(dialer)
+    assert _post_status(client, {"CallSid": _sid(1), "CallStatus": "no-answer", "CallDuration": "0"}).status_code == 200
+    _make_retry_due(request_id)
+    assert process_next_outbound(app.state.settings, app.state.session_factory, dialer) == "dialed"
+    opened = _post_twiml(client, _answered_form(_sid(2)))
+    assert "automated AI" in opened.text
+    model.scripts.append(_reply({"confirmed_total": "18.00", "eta_minutes": 25}))
+    with client.websocket_connect(OUTBOUND_RELAY_PATH) as ws:
+        _setup(ws, _sid(2), _token(opened.text))
+        _collect(ws)
+        _prompt(ws, "Yes, that is confirmed. The total is 18 dollars and the ETA is 25 minutes.")
+        _collect(ws, until="end")
+    request = _load_request(request_id)
+    assert request.outcome == Outcome.CONFIRMED
+    job = _outbound_job(request_id)
+    assert job.attempt_count == 2
+    assert job.job_status == JobStatus.COMPLETED
+    callback_jobs = [row for row in _jobs(request_id) if row.job_type == JobType.CUSTOMER_CALLBACK]
+    assert len(callback_jobs) == 1
+
+
+@pytest.mark.parametrize("status", ["busy", "failed", "canceled"])
+def test_retry_busy_failed_or_canceled_is_final_without_another_retry(outbound, status: str) -> None:
+    client, dialer, _model = outbound
+    request_id, _payload = _store_request(CONFIRMED_CASES[0])
+    _dial(dialer)
+    assert _post_status(client, {"CallSid": _sid(1), "CallStatus": "no-answer", "CallDuration": "0"}).status_code == 200
+    _make_retry_due(request_id)
+    assert process_next_outbound(app.state.settings, app.state.session_factory, dialer) == "dialed"
+    assert _post_status(client, {"CallSid": _sid(2), "CallStatus": status, "CallDuration": "0"}).status_code == 200
+    request = _load_request(request_id)
+    assert request.request_status == RequestStatus.COMPLETED
+    assert request.outcome == Outcome.UNSUCCESSFUL
+    job = _outbound_job(request_id)
+    assert job.job_status == JobStatus.COMPLETED
+    assert job.attempt_count == 2
+    assert len([row for row in _jobs(request_id) if row.job_type == JobType.CUSTOMER_CALLBACK]) == 1
+    assert process_next_outbound(app.state.settings, app.state.session_factory, dialer) == "idle"
+    assert len(dialer.calls) == 2
+
+
+def test_kill_switch_blocks_the_no_answer_retry_and_queues_callback(outbound) -> None:
+    client, dialer, _model = outbound
+    request_id, _payload = _store_request(CONFIRMED_CASES[0])
+    _dial(dialer)
+    assert _post_status(client, {"CallSid": _sid(1), "CallStatus": "no-answer", "CallDuration": "0"}).status_code == 200
+    _make_retry_due(request_id)
+    app.state.settings.emergency_outbound_kill_switch = True
+    bag: list[str] = []
+
+    class _Capture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            bag.append(record.getMessage())
+
+    handler = _Capture()
+    logger = logging.getLogger("speakease.outbound")
+    logger.addHandler(handler)
+    try:
+        result = process_next_outbound(app.state.settings, app.state.session_factory, dialer)
+    finally:
+        logger.removeHandler(handler)
+    assert result == "kill_switch"
+    assert len(dialer.calls) == 1
+    request = _load_request(request_id)
+    assert request.request_status == RequestStatus.COMPLETED
+    assert request.outcome == Outcome.UNSUCCESSFUL
+    assert "kill switch" in (request.failure_reason or "")
+    job = _outbound_job(request_id)
+    assert job.job_status == JobStatus.COMPLETED
+    callback_jobs = [row for row in _jobs(request_id) if row.job_type == JobType.CUSTOMER_CALLBACK]
+    assert len(callback_jobs) == 1
+    text = "\n".join(bag)
+    assert "kill switch" in text
+    assert PHONE not in text
+    assert "+155****0100" in text
+
+
+def test_retry_rechecks_the_allowlist_before_dialing(outbound) -> None:
+    client, dialer, _model = outbound
+    request_id, _payload = _store_request(CONFIRMED_CASES[0])
+    _dial(dialer)
+    assert _post_status(client, {"CallSid": _sid(1), "CallStatus": "no-answer", "CallDuration": "0"}).status_code == 200
+    with app.state.session_factory() as db:
+        request = db.get(ServiceRequest, request_id)
+        assert request is not None
+        target = db.get(Target, request.target_id)
+        assert target is not None
+        target.is_active = False
+        db.commit()
+    _make_retry_due(request_id)
+    assert process_next_outbound(app.state.settings, app.state.session_factory, dialer) == "blocked"
+    assert len(dialer.calls) == 1
+    finished = _load_request(request_id)
+    assert finished.outcome == Outcome.UNSUCCESSFUL
+    assert "allowlisted" in (finished.failure_reason or "")
+    assert len([row for row in _jobs(request_id) if row.job_type == JobType.CUSTOMER_CALLBACK]) == 1
 
 
 def test_disconnect_after_possible_acceptance_is_uncertain_without_retry(outbound) -> None:
@@ -1270,10 +1513,16 @@ def test_crash_before_call_sid_is_stored_reconciles_from_the_attempt(outbound) -
     )
     assert accepted.status_code == 200
     request = _load_request(request_id)
-    assert request.outcome == Outcome.UNSUCCESSFUL
-    assert "did not answer" in (request.failure_reason or "")
+    assert request.request_status == RequestStatus.CALLING_TARGET
+    assert request.outcome is None
     assert _calls(request_id)[0].twilio_call_sid == call_sid
+    assert _calls(request_id)[0].call_status == "no-answer"
+    assert _calls(request_id)[0].ended_at is not None
+    outbound_job = next(job for job in _jobs(request_id) if job.job_type == JobType.TARGET_OUTBOUND)
+    assert outbound_job.job_status == JobStatus.PENDING
+    assert outbound_job.attempt_count == 1
     assert len(crashed.calls) == 1
+    assert not any(job.job_type == JobType.CUSTOMER_CALLBACK for job in _jobs(request_id))
 
 
 def test_restart_with_a_pending_attempt_does_not_redial(outbound) -> None:
@@ -1322,7 +1571,10 @@ def test_restart_lookup_attaches_the_accepted_call_sid(outbound) -> None:
     assert _load_request(request_id).request_status == RequestStatus.CALLING_TARGET
     form = {"CallSid": call_sid, "CallStatus": "no-answer", "From": TWILIO_FROM, "To": PHONE}
     assert _post_status(client, form).status_code == 200
-    assert _load_request(request_id).outcome == Outcome.UNSUCCESSFUL
+    request = _load_request(request_id)
+    assert request.request_status == RequestStatus.CALLING_TARGET
+    assert request.outcome is None
+    assert _calls(request_id)[0].twilio_call_sid == call_sid
     assert len(crashed.calls) == 1
 
 

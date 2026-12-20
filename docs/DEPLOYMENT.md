@@ -31,7 +31,7 @@ alembic upgrade head && python -m app.seed && uvicorn app.main:app --host 0.0.0.
 
 `TRUSTED_PROXY_HOPS` is `1`. Admin login limits then use the rightmost `X-Forwarded-For` hop, which is the client Render's edge observed. `0` ignores that header and uses the socket address. On Render that socket is the proxy, so every visitor would share one window.
 
-`EMERGENCY_OUTBOUND_KILL_SWITCH` is `true`. The worker keeps polling and does not dial, and a new inbound approval is refused, until you set this to `false` in the Dashboard.
+`EMERGENCY_OUTBOUND_KILL_SWITCH` is `true`. The worker keeps polling and does not dial, and a new inbound approval is refused, until you set this to `false` in the Dashboard. A due unanswered-target retry is closed as unsuccessful instead of remaining pending.
 
 `DATA_RETENTION_DAYS` is `0`, which keeps every row. A positive value deletes `COMPLETED` and `INCOMPLETE` requests older than that many days, with their calls and jobs. In-flight requests and allowlisted targets stay.
 
@@ -80,7 +80,7 @@ Phone values are E.164: a leading `+`, a first digit `1`–`9`, and 8 to 15 digi
 | --- | --- | --- | --- |
 | `PUBLIC_BASE_URL` | `sync: false` | Absolute `http` or `https` origin. No userinfo, path, query, or fragment. `APP_ENV=production` requires `https`. | Origin Twilio signed. Webhook checks rebuild the public URL from this value. |
 | `DATABASE_URL` | from `speakease-db` `connectionString` | PostgreSQL or SQLite URL. `postgres://` is rewritten to `postgresql+psycopg://`. | SQLAlchemy and Alembic. |
-| `EMERGENCY_OUTBOUND_KILL_SWITCH` | `true` | Required. Blank fails startup. | `true` refuses a new inbound authorization and refuses target and callback dials. Pending jobs stay pending. |
+| `EMERGENCY_OUTBOUND_KILL_SWITCH` | `true` | Required. Blank fails startup. | `true` refuses a new inbound authorization and refuses target and callback dials. Pending first-attempt jobs stay pending. A due unanswered-target retry is not dialed: the request is marked unsuccessful and the customer callback is queued. |
 | `TEST_TARGET_PHONE` | `sync: false` | E.164. | Default allowlisted test desk. The seed activates this number for every scenario that has no override. |
 
 ### Test-target allowlist
@@ -130,6 +130,7 @@ The process boots when these are unset so `/health` can pass. Voice webhooks the
 | `INBOUND_SILENCE_PROMPTS` | `1` | `1` | Integer 0–2. | Check-ins before the call ends without approval. One is the default. |
 | `OUTBOUND_POLL_SECONDS` | `2` | `2` | Number 0.2–120. | How often the worker looks for a due job. |
 | `OUTBOUND_RING_TIMEOUT_SECONDS` | `40` | `40` | Integer 5–600. | Twilio ring timeout for the target call. 40 seconds leaves ringing time after international setup. Busy, no-answer, failed, and canceled arrive as status callbacks. |
+| `OUTBOUND_NO_ANSWER_RETRY_SECONDS` | `8` | `8` | Integer 0–300. | Delay before the single retry of a target call that ended `no-answer`. A second `no-answer`, or `busy`, `failed`, or `canceled` on either attempt, is final. |
 | `CALLBACK_RING_TIMEOUT_SECONDS` | `40` | `40` | Integer 5–600. | Twilio ring timeout for the customer callback. Same default as the target call so international setup still leaves time to answer. |
 | `OUTBOUND_WORKER_ENABLED` | `true` | `true` | Boolean. | `false` leaves jobs pending. The loop does not start. |
 | `MAX_CALL_DURATION_SECONDS` | `180` | `180` | Integer 30–900. | Socket cap, and Twilio `time_limit` on target and callback creates. An inbound row still open 60 seconds after this is treated as abandoned when the concurrent cap is checked. |

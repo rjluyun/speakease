@@ -46,7 +46,7 @@ deposits, no item substitutes or prepayment, no account changes).
   Python/FastAPI, deployed on Render. The live deployment uses a small local
   database file for request/job state — enough for this bounded, allowlisted
   test, with the known trade-off that a redeploy or restart clears that
-  history. **602 automated tests** cover inbound, outbound, callback, admin,
+  history. **611 automated tests** cover inbound, outbound, callback, admin,
   scenarios, jobs, state transitions, and security, with no live Twilio or
   Anthropic calls in the test suite. Live end-to-end calls have been tested;
   conversation polish is in progress.
@@ -54,10 +54,10 @@ deposits, no item substitutes or prepayment, no account changes).
 ## The three calls
 
 1. **Customer intake.** Twilio posts to `/twilio/voice/inbound`. ConversationRelay carries the conversation. The greeting says this is an AI research prototype and a simulated test. The caller picks one scenario, hears a summary of the validated fields, and must say an explicit yes. Approval stores the payload, links the active allowlisted test target, and enqueues one `TARGET_OUTBOUND` job (`target-outbound:{request_id}`). A hang-up before approval is `INCOMPLETE` and enqueues nothing.
-2. **Target call.** The worker dials only that target's phone number. Twilio still reports answering-machine detection, but `machine_start` and `machine_end_*` are connected to ConversationRelay the same way a human or `unknown` answer is. Only `fax` is hung up. If the target's first words are a voicemail greeting, the call ends unsuccessful and the customer callback still runs. The target call is not redialed. The opening line states the approved request. `CONFIRMED` requires an explicit confirmation that still fits the approved bounds. A repeat status callback does not dial again.
+2. **Target call.** The worker dials only that target's phone number. Twilio still reports answering-machine detection, but `machine_start` and `machine_end_*` are connected to ConversationRelay the same way a human or `unknown` answer is. Only `fax` is hung up. If the target's first words are a voicemail greeting, the call ends unsuccessful and the customer callback still runs. If the first attempt ends `no-answer`, SpeakEase waits `OUTBOUND_NO_ANSWER_RETRY_SECONDS` (default 8) and places one retry. A second `no-answer`, or `busy`, `failed`, or `canceled` on either attempt, is final. The opening line states the approved request. `CONFIRMED` requires an explicit confirmation that still fits the approved bounds. A repeat status callback does not dial again.
 3. **Customer callback.** The same worker dials `requests.customer_phone` and speaks a fixed script from the stored outcome. There is no model on this leg. The script plays twice, with a pause before each `<Say>`. `DetectMessageEnd` is the default so a voicemail beep can finish before Twilio fetches that TwiML. Withheld caller ID is skipped.
 
-`EMERGENCY_OUTBOUND_KILL_SWITCH=true` refuses a new approval and refuses both dials. Pending jobs stay pending.
+`EMERGENCY_OUTBOUND_KILL_SWITCH=true` refuses a new approval and refuses both dials. Pending first-attempt jobs stay pending. A due unanswered-target retry is not dialed; that request is marked unsuccessful and the customer callback is queued.
 
 ## Scenarios
 
@@ -272,7 +272,7 @@ Job claiming on SQLite uses one atomic update so two connections cannot take the
 
 - Webhooks check `X-Twilio-Signature` against the reconstructed public URL, including the query string.
 - ConversationRelay `callToken` values are HMAC-bound to one CallSid and one leg, expire, and are single-use. The nonce is stored on the call row.
-- The kill switch blocks a new authorization and both dials.
+- The kill switch blocks a new authorization and both dials. A due unanswered-target retry is not placed.
 - `DAILY_REQUEST_CAP`, `MAX_CONCURRENT_CALLS`, `MAX_CALL_DURATION_SECONDS`, `ANTHROPIC_MAX_TOKENS`, `ANTHROPIC_TIMEOUT_SECONDS`, and `CALLBACK_MAX_ATTEMPTS` bound cost. The model client does not retry. A configured `ANTHROPIC_MAX_TOKENS` below 320 is raised to 320 on the API call so a short cap cannot cut off intake.
 - Outbound dials only an active `is_test_target` row whose type matches the scenario.
 - `/admin` is read-only. Login needs `ADMIN_PASSWORD_HASH` (PBKDF2-HMAC-SHA256, at least 100000 iterations) and `ADMIN_SESSION_SECRET`. The cookie is signed, `HttpOnly`, and `SameSite=Lax`, with `Path=/admin`. Failed logins are limited per client. `TRUSTED_PROXY_HOPS=1` on Render uses the rightmost `X-Forwarded-For` hop. `0` uses the socket address and ignores that header.

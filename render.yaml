@@ -86,6 +86,8 @@ services:
         value: "2"
       - key: OUTBOUND_RING_TIMEOUT_SECONDS
         value: "40"
+      - key: OUTBOUND_NO_ANSWER_RETRY_SECONDS
+        value: "8"
       - key: CALLBACK_RING_TIMEOUT_SECONDS
         value: "40"
       - key: OUTBOUND_WORKER_ENABLED
