@@ -46,7 +46,7 @@ deposits, no item substitutes or prepayment, no account changes).
   Python/FastAPI, deployed on Render. The live deployment uses a small local
   database file for request/job state — enough for this bounded, allowlisted
   test, with the known trade-off that a redeploy or restart clears that
-  history. **250 automated tests** cover inbound, outbound, callback, admin,
+  history. **602 automated tests** cover inbound, outbound, callback, admin,
   scenarios, jobs, state transitions, and security, with no live Twilio or
   Anthropic calls in the test suite. Live end-to-end calls have been tested;
   conversation polish is in progress.

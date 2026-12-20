@@ -386,6 +386,8 @@ def _play(client: TestClient, dialer: FakeDialer, *, answered_by: str = "human")
     assert placed["machine_detection"] == "DetectMessageEnd"
     assert placed.get("record") is not True
     assert placed["time_limit_seconds"] == app.state.settings.max_call_duration_seconds
+    assert placed["timeout_seconds"] == app.state.settings.callback_ring_timeout_seconds
+    assert placed["timeout_seconds"] == 40
     twiml = urlsplit(str(placed["twiml_url"]))
     status = urlsplit(str(placed["status_callback_url"]))
     assert twiml.path == CALLBACK_TWIML_PATH

@@ -133,6 +133,9 @@ def test_prompt_does_not_drop_a_non_utc_time() -> None:
     assert "Do not leave the time null" in prompt
     assert "Dubai" in prompt
     assert "leave that field null" not in prompt
+    assert "patient_name" in prompt
+    assert "Never emit name, patient, guest, or customer as a field key" in prompt
+    assert "at most twelve words" in prompt
 
 
 @pytest.mark.parametrize(
