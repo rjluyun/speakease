@@ -27,6 +27,7 @@ from app.main import app
 from app.models import BackgroundJob, CallTransaction, ServiceRequest, Target
 from app.scenarios import registry
 from app.seed import seed_test_targets
+from app.voice.dialer import TwilioDialer
 from app.voice.outbound_service import process_next_outbound, recover_interrupted_outbound
 from app.voice.service import STALE_INBOUND_MARGIN_SECONDS
 from app.voice.outbound_turn import opening_speech
@@ -336,7 +337,7 @@ def _dial(dialer: FakeDialer):
     assert placed["from_number"] == TWILIO_FROM
     assert placed["time_limit_seconds"] == app.state.settings.max_call_duration_seconds
     assert placed["timeout_seconds"] == app.state.settings.outbound_ring_timeout_seconds
-    assert placed["timeout_seconds"] == 20
+    assert placed["timeout_seconds"] == 40
     _assert_attempt_pair(str(placed["twiml_url"]), str(placed["status_callback_url"]), OUTBOUND_TWIML_PATH, OUTBOUND_STATUS_PATH)
     assert CUSTOMER not in {placed["to"], placed["from_number"]}
     return str(placed["to"])
@@ -666,6 +667,42 @@ def test_disconnect_after_possible_acceptance_is_uncertain_without_retry(outboun
     _assert_completed_outbound_enqueued_one_callback(request_id)
     assert process_next_outbound(app.state.settings, app.state.session_factory, dialer) == "idle"
     assert len(dialer.calls) == 1
+
+
+def test_target_dial_passes_forty_second_timeout_to_twilio_create(
+    outbound, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _client, _dialer, _model = outbound
+    _store_request(CONFIRMED_CASES[0])
+    created: dict[str, object] = {}
+    settings = app.state.settings
+    previous_sid = settings.twilio_account_sid
+    settings.twilio_account_sid = "ACaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+    class _Call:
+        sid = "CA" + "cd" * 16
+
+    class _Calls:
+        def create(self, **kwargs: object) -> _Call:
+            created.update(kwargs)
+            return _Call()
+
+    class _Client:
+        def __init__(self, *_args: object) -> None:
+            self.calls = _Calls()
+
+    monkeypatch.setattr("app.voice.dialer.Client", _Client)
+    try:
+        result = process_next_outbound(settings, app.state.session_factory, TwilioDialer(settings))
+        assert result == "dialed"
+        assert created["to"] == PHONE
+        assert created["from_"] == TWILIO_FROM
+        assert created["timeout"] == 40
+        assert created["timeout"] == settings.outbound_ring_timeout_seconds
+        assert created["time_limit"] == settings.max_call_duration_seconds
+        assert created["record"] is False
+    finally:
+        settings.twilio_account_sid = previous_sid
 
 
 def test_duplicate_job_claim_places_one_call(outbound) -> None:

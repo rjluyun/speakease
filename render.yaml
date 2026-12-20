@@ -85,7 +85,7 @@ services:
       - key: OUTBOUND_POLL_SECONDS
         value: "2"
       - key: OUTBOUND_RING_TIMEOUT_SECONDS
-        value: "20"
+        value: "40"
       - key: CALLBACK_RING_TIMEOUT_SECONDS
         value: "40"
       - key: OUTBOUND_WORKER_ENABLED

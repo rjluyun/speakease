@@ -129,8 +129,8 @@ The process boots when these are unset so `/health` can pass. Voice webhooks the
 | `SILENCE_GRACE_SECONDS` | `3` | `3` | Number 0–30. | Extra wait after playback ends, before that silence window. |
 | `INBOUND_SILENCE_PROMPTS` | `1` | `1` | Integer 0–2. | Check-ins before the call ends without approval. One is the default. |
 | `OUTBOUND_POLL_SECONDS` | `2` | `2` | Number 0.2–120. | How often the worker looks for a due job. |
-| `OUTBOUND_RING_TIMEOUT_SECONDS` | `20` | `20` | Integer 5–600. | Twilio ring timeout for the target call. Busy, no-answer, failed, and canceled arrive as status callbacks. |
-| `CALLBACK_RING_TIMEOUT_SECONDS` | `40` | `40` | Integer 5–600. | Twilio ring timeout for the customer callback. Longer than the target call so international setup still leaves time to answer. |
+| `OUTBOUND_RING_TIMEOUT_SECONDS` | `40` | `40` | Integer 5–600. | Twilio ring timeout for the target call. 40 seconds leaves ringing time after international setup. Busy, no-answer, failed, and canceled arrive as status callbacks. |
+| `CALLBACK_RING_TIMEOUT_SECONDS` | `40` | `40` | Integer 5–600. | Twilio ring timeout for the customer callback. Same default as the target call so international setup still leaves time to answer. |
 | `OUTBOUND_WORKER_ENABLED` | `true` | `true` | Boolean. | `false` leaves jobs pending. The loop does not start. |
 | `MAX_CALL_DURATION_SECONDS` | `180` | `180` | Integer 30–900. | Socket cap, and Twilio `time_limit` on target and callback creates. An inbound row still open 60 seconds after this is treated as abandoned when the concurrent cap is checked. |
 | `DAILY_REQUEST_CAP` | `25` | `25` | Integer 1–10000. | New inbound calls, and outbound or callback dials, stop after today's count. |

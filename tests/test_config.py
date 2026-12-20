@@ -132,7 +132,7 @@ def test_cost_caps_are_bounded() -> None:
     assert settings.max_concurrent_calls == 1
     assert settings.silence_grace_seconds == 3.0
     assert settings.inbound_silence_seconds == 15.0
-    assert settings.outbound_ring_timeout_seconds == 20
+    assert settings.outbound_ring_timeout_seconds == 40
     assert settings.callback_ring_timeout_seconds == 40
     assert settings.trusted_proxy_hops == 0
     assert settings.data_retention_days == 0
