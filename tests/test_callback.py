@@ -582,6 +582,22 @@ def test_three_call_unsuccessful_and_uncertain_do_not_claim_success(flow) -> Non
     target_sid = "CA" + f"{len(dialer.calls):032x}"
     failed = _post_outbound_status(client, target_sid, "no-answer")
     assert failed.status_code == 200
+    waiting = _load(request_id)
+    assert waiting.request_status == RequestStatus.CALLING_TARGET
+    assert waiting.outcome is None
+    with app.state.session_factory() as db:
+        job = db.scalar(
+            select(BackgroundJob)
+            .where(BackgroundJob.request_id == request_id)
+            .where(BackgroundJob.job_type == JobType.TARGET_OUTBOUND)
+        )
+        assert job is not None
+        job.scheduled_at = clock.utcnow() - timedelta(seconds=1)
+        db.commit()
+    assert process_next_outbound(app.state.settings, app.state.session_factory, dialer) == "dialed"
+    retry_sid = "CA" + f"{len(dialer.calls):032x}"
+    second = _post_outbound_status(client, retry_sid, "no-answer")
+    assert second.status_code == 200
     request = _load(request_id)
     assert request.outcome == Outcome.UNSUCCESSFUL
     heard = _play(client, dialer)

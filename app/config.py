@@ -71,6 +71,8 @@ class Settings(BaseSettings):
     # Twilio ring timeout. Busy, no-answer, failed, and canceled arrive as status callbacks.
     # 40 seconds leaves ringing time after international setup (for example +971).
     outbound_ring_timeout_seconds: int = Field(default=40, ge=5, le=600)
+    # Delay before the single retry of an unanswered target call.
+    outbound_no_answer_retry_seconds: int = Field(default=8, ge=0, le=300)
     # Customer callback ring timeout. Same default as the target call so international
     # setup still leaves time to answer before Twilio reports no-answer.
     callback_ring_timeout_seconds: int = Field(default=40, ge=5, le=600)
