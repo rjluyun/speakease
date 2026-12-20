@@ -19,7 +19,7 @@ from app.jsonutil import to_jsonable
 from app.phone import mask_text
 from app.scenarios import registry
 from app.scenarios.errors import BudgetExceededError, ScenarioValidationError
-from app.scenarios.guards import find_payment_violations, find_phi_violations
+from app.scenarios.guards import find_payment_violations, find_phi_violations, require_fictional_name
 from app.scenarios.menu import MENU, MENU_BY_ID
 from app.voice.numbers import money_mentioned, number_mentioned, parse_spoken_integer, spoken_count
 from app.voice.when import DUBAI, parse_caller_window, party_size_spoken, spoken_dubai_window, zone_choice
@@ -122,6 +122,70 @@ DURATION_SPEECH = "This test call has reached its time limit, so I will not plac
 SILENCE_SPEECH = "I have not heard you, so I will not place the test request. Goodbye."
 SILENCE_CHECK = "Are you still there? I have not placed the test request."
 REPEAT_SPEECH = "I didn't catch that. Please say it one more time, without payment or medical details."
+LOOP_END_SPEECH = "I'm having trouble capturing that, so I won't place the test request. Goodbye."
+_LOOP_END_AFTER = 4
+_SCENARIO_ACK = {
+    ScenarioType.FOOD_ORDER: "I got your food order request.",
+    ScenarioType.SUPPORT_INQUIRY: "I got your support request.",
+    ScenarioType.APPOINTMENT_BOOKING: "I got your appointment request.",
+    ScenarioType.RESTAURANT_RESERVATION: "I got your restaurant reservation request.",
+    ScenarioType.ITEM_AVAILABILITY: "I got your item check request.",
+}
+_NAME_FIELD = {
+    ScenarioType.FOOD_ORDER: "customer_name",
+    ScenarioType.SUPPORT_INQUIRY: "customer_name",
+    ScenarioType.APPOINTMENT_BOOKING: "patient_name",
+    ScenarioType.RESTAURANT_RESERVATION: "guest_name",
+    ScenarioType.ITEM_AVAILABILITY: "hold_name",
+}
+_GENERIC_NAME_KEYS = ("name", "patient", "guest", "customer")
+_NAME_LEAD_INS = (
+    "the fictional name is",
+    "fictional name is",
+    "my name is",
+    "this is",
+    "call me",
+    "it's",
+    "it is",
+)
+_NAME_STOPWORDS = frozenset(
+    {
+        "a",
+        "an",
+        "the",
+        "yes",
+        "no",
+        "please",
+        "pizza",
+        "order",
+        "food",
+        "appointment",
+        "reservation",
+        "support",
+        "check",
+        "want",
+        "need",
+        "book",
+        "item",
+        "availability",
+        "checkup",
+        "dental",
+        "vision",
+        "uh",
+        "um",
+        "hmm",
+        "hm",
+        "ah",
+        "oh",
+        "okay",
+        "ok",
+        "yeah",
+        "yep",
+        "hello",
+        "hi",
+        "thanks",
+    }
+)
 
 # The server asks for one missing field. The first string is the specific
 # reprompt (with an example). The second is the choice format after two misses.
@@ -163,6 +227,25 @@ _CHOICE = {
     "hold_name": "Say a fictional name for the hold, like Alex Example.",
     "confirm": "Say yes to approve, or say the field to change.",
 }
+_NARROW = {
+    "scenario": "Say food order, support, appointment, reservation, or item check.",
+    "menu_item_id": "Say the pizza name only.",
+    "size": "Say small, medium, or large only.",
+    "quantity": "Say just the number.",
+    "customer_name": "Please say just a fictional first name, like Alex.",
+    "authorized_budget": "Say just the dollar amount.",
+    "question": "Say the question in a few words.",
+    "reference_id": "Say just the fictional reference id.",
+    "patient_name": "Please say just a fictional first name, like Alex.",
+    "consultation_type": "Say checkup, dental, vision, or physiotherapy only.",
+    "window_start": "Say just the day and time.",
+    "window_end": "Say just the day and time.",
+    "guest_name": "Please say just a fictional first name, like Alex.",
+    "party_size": "Say just the number of people.",
+    "item_name": "Say just the item name.",
+    "hold_name": "Please say just a fictional first name, like Alex.",
+    "confirm": "Say yes or no.",
+}
 _SCENARIO_HINTS = {
     ScenarioType.FOOD_ORDER: ("pizza", "food", "pepperoni", "margherita", "veggie"),
     ScenarioType.SUPPORT_INQUIRY: ("support", "ticket", "reference"),
@@ -203,6 +286,7 @@ class TurnEffect:
     use_model_say: bool
     extracted: dict[str, Any] | None = None
     asked: str = ""
+    hangup: bool = False
 
 
 def is_explicit_approval(text: str) -> bool:
@@ -284,6 +368,7 @@ def apply_extraction(
     say: str,
     utterance: str = "",
     now: datetime | None = None,
+    truncated: bool = False,
 ) -> TurnEffect:
     """Merge one extraction into ``state`` and choose the next spoken line.
 
@@ -302,7 +387,10 @@ def apply_extraction(
 
     draft = {} if switching else dict(state.draft)
     budget = None if active != ScenarioType.FOOD_ORDER else (None if switching else state.budget)
+    asked_before = missing_field_names(state)
+    extraction_empty = not any(value not in (None, "") for value in fields.values())
     fields = _with_caller_window(active, fields, utterance, moment)
+    fields = _with_generic_name(active, fields, draft)
     normalized, parsed_budget = _normalize(active, fields, now=moment)
     changed: dict[str, Any] = {}
     for key, value in normalized.items():
@@ -324,6 +412,19 @@ def apply_extraction(
         if allow_budget and budget != parsed_budget:
             budget = parsed_budget
             budget_changed = True
+    recovered = _recover_name(
+        active,
+        draft,
+        utterance,
+        asked_before=asked_before,
+        extraction_empty=extraction_empty,
+        truncated=truncated,
+    )
+    if recovered is not None:
+        name_field, name_value = recovered
+        if draft.get(name_field) != name_value:
+            draft[name_field] = name_value
+            changed[name_field] = name_value
     refusal = _refusal_code(active, draft, fields)
     if refusal:
         safe_draft = _without_sensitive(active, draft)
@@ -337,6 +438,16 @@ def apply_extraction(
 
     missing = _missing(active, draft, budget)
     if missing:
+        newly_identified = (state.scenario is None or switching) and not changed and not budget_changed
+        if newly_identified:
+            ack = _SCENARIO_ACK.get(active, "I got your request.")
+            return TurnEffect(
+                state=_collecting(active, draft, budget),
+                speech=f"{ack} {_ask(missing)}",
+                use_model_say=False,
+                extracted=changed,
+                asked=missing[0],
+            )
         if not changed and not budget_changed:
             held = _collecting(
                 active,
@@ -405,6 +516,15 @@ def note_unintelligible(state: IntakeState) -> TurnEffect:
             miss_field="confirm",
             miss_count=count,
         )
+        if count >= _LOOP_END_AFTER:
+            return TurnEffect(
+                state=kept,
+                speech=LOOP_END_SPEECH,
+                use_model_say=False,
+                extracted={},
+                asked="confirm",
+                hangup=True,
+            )
         return TurnEffect(
             state=kept,
             speech=_failure_prompt("confirm", count),
@@ -422,8 +542,18 @@ def note_unintelligible(state: IntakeState) -> TurnEffect:
         draft = dict(state.draft)
         budget = state.budget
     count = state.miss_count + 1 if state.miss_field == field else 1
+    kept = _collecting(state.scenario, draft, budget, miss_field=field, miss_count=count)
+    if count >= _LOOP_END_AFTER:
+        return TurnEffect(
+            state=kept,
+            speech=LOOP_END_SPEECH,
+            use_model_say=False,
+            extracted={},
+            asked=field,
+            hangup=True,
+        )
     return TurnEffect(
-        state=_collecting(state.scenario, draft, budget, miss_field=field, miss_count=count),
+        state=kept,
         speech=_failure_prompt(field, count),
         use_model_say=False,
         extracted={},
@@ -958,10 +1088,85 @@ def _mentioned(key: str, value: Any, utterance: str) -> bool:
 
 
 def _failure_prompt(field: str, count: int) -> str:
+    if count >= 3:
+        return _NARROW.get(field, _NARROW["scenario"])
     if count >= 2:
         return _CHOICE.get(field, _CHOICE["scenario"])
     example = _EXAMPLE.get(field, _EXAMPLE["scenario"])
     return f"I didn't catch that. {example}"
+
+
+def _with_generic_name(
+    scenario: ScenarioType,
+    fields: dict[str, Any],
+    draft: dict[str, Any],
+) -> dict[str, Any]:
+    """Copy a generic name key onto the scenario's name field when that field is unset."""
+    name_field = _NAME_FIELD.get(scenario)
+    if name_field is None:
+        return fields
+    copied = dict(fields)
+    if draft.get(name_field) not in (None, "") or copied.get(name_field) not in (None, ""):
+        return copied
+    for key in _GENERIC_NAME_KEYS:
+        value = copied.get(key)
+        if isinstance(value, str) and value.strip():
+            copied[name_field] = value
+            break
+    return copied
+
+
+def _recover_name(
+    scenario: ScenarioType,
+    draft: dict[str, Any],
+    utterance: str,
+    *,
+    asked_before: list[str],
+    extraction_empty: bool,
+    truncated: bool,
+) -> tuple[str, str] | None:
+    """Fill a missing name from the transcript when extraction was truncated or empty.
+
+    The remainder is kept only when it is 1–3 words and passes the same name,
+    payment, and PHI checks as a model-extracted value. Nothing is invented.
+    """
+    name_field = _NAME_FIELD.get(scenario)
+    if name_field is None or not asked_before or asked_before[0] != name_field:
+        return None
+    if draft.get(name_field) not in (None, ""):
+        return None
+    if not truncated and not extraction_empty:
+        return None
+    recovered = name_from_transcript(utterance, scenario=scenario)
+    if recovered is None:
+        return None
+    return name_field, recovered
+
+
+def name_from_transcript(utterance: str, *, scenario: ScenarioType) -> str | None:
+    """Return a caller-stated fictional name, or None when the words are not a safe name."""
+    text = " ".join(utterance.split()).strip(" .,!?;:")
+    if not text:
+        return None
+    folded = text.casefold()
+    for lead in _NAME_LEAD_INS:
+        if folded == lead:
+            return None
+        prefix = lead + " "
+        if folded.startswith(prefix):
+            text = text[len(lead) :].strip(" .,!?;:")
+            break
+    words = text.split()
+    if not 1 <= len(words) <= 3:
+        return None
+    if any(word.casefold().strip(".,!?;:") in _NAME_STOPWORDS for word in words):
+        return None
+    if find_payment_violations(text) or find_phi_violations(text):
+        return None
+    try:
+        return require_fictional_name(text, scenario_type=scenario)
+    except ScenarioValidationError:
+        return None
 
 
 def _progress_speech(

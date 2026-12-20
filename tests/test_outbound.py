@@ -335,6 +335,8 @@ def _dial(dialer: FakeDialer):
     assert placed["to"] == PHONE
     assert placed["from_number"] == TWILIO_FROM
     assert placed["time_limit_seconds"] == app.state.settings.max_call_duration_seconds
+    assert placed["timeout_seconds"] == app.state.settings.outbound_ring_timeout_seconds
+    assert placed["timeout_seconds"] == 20
     _assert_attempt_pair(str(placed["twiml_url"]), str(placed["status_callback_url"]), OUTBOUND_TWIML_PATH, OUTBOUND_STATUS_PATH)
     assert CUSTOMER not in {placed["to"], placed["from_number"]}
     return str(placed["to"])

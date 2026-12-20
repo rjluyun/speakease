@@ -141,7 +141,7 @@ def process_next_callback(settings: Settings, factory: sessionmaker[Session], di
             from_number=settings.twilio_phone_number,
             twiml_url=twiml_url,
             status_callback_url=status_url,
-            timeout_seconds=settings.outbound_ring_timeout_seconds,
+            timeout_seconds=settings.callback_ring_timeout_seconds,
             time_limit_seconds=settings.max_call_duration_seconds,
             machine_detection=settings.callback_machine_detection,
         )

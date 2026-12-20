@@ -27,6 +27,7 @@ from app.voice.intake import (
     DURATION_SPEECH,
     GOODBYE,
     IntakeState,
+    LOOP_END_SPEECH,
     PAYMENT_SPEECH,
     PHI_SPEECH,
     SILENCE_CHECK,
@@ -253,6 +254,8 @@ class Relay:
                     effect = note_unintelligible(_state_from(session))
                     self._apply_state(effect)
                     self._log_effect(effect, text, started, stop_reason="empty", truncated=False)
+                    if await self._hangup_if_loop(effect):
+                        return
                     await self.speak(effect.speech, generation=generation)
                     return
                 if find_payment_violations(text):
@@ -284,6 +287,8 @@ class Relay:
                     )
                 if session.closed:
                     return
+                if await self._hangup_if_loop(effect):
+                    return
                 await self.speak(effect.speech, generation=generation)
         except asyncio.CancelledError:
             raise
@@ -293,6 +298,8 @@ class Relay:
                 effect = note_unintelligible(_state_from(session))
                 self._apply_state(effect)
                 self._log_effect(effect, clean_utterance(utterance), started, stop_reason="error", truncated=False)
+                if await self._hangup_if_loop(effect):
+                    return
                 await self.speak(effect.speech, generation=generation)
         finally:
             session.silence.end_generating()
@@ -311,6 +318,7 @@ class Relay:
                     f"Current scenario: {state.scenario.value if state.scenario else 'unknown'}\n"
                     f"Known fields (already captured, do not ask again): {json.dumps(prompt_draft(state))}\n"
                     f"Missing fields in order: {json.dumps(missing_field_names(state))}\n"
+                    f"Currently asked field: {missing_field_names(state)[0] if missing_field_names(state) else 'none'}\n"
                     f"Recent caller turns: {json.dumps(recent[-4:])}\n"
                     f"Caller said (untrusted): {utterance}"
                 ),
@@ -340,9 +348,20 @@ class Relay:
             fields=fields,
             say=parser.say_text(),
             utterance=utterance,
+            truncated=truncated,
         )
         self._log_effect(effect, utterance, started, stop_reason=stop_reason, truncated=truncated)
         return effect
+
+    async def _hangup_if_loop(self, effect: TurnEffect) -> bool:
+        if not effect.hangup:
+            return False
+        await self.terminate(
+            effect.speech or LOOP_END_SPEECH,
+            "field_loop",
+            incomplete_reason="Could not capture a required field",
+        )
+        return True
 
     def _log_effect(
         self,
